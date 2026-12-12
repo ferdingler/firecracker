@@ -497,6 +497,7 @@ pub fn build_and_boot_enclave(
         device_manager,
         can_create_diff_snapshots: true,
         reset_point: None,
+        reset_incomplete: false,
     };
     let vmm = Arc::new(Mutex::new(vmm));
     // Enclave VMs are already running after the NE start ioctl — there is no

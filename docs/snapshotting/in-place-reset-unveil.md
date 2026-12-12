@@ -136,3 +136,12 @@ stale; a failed drain in a guest device reset panics (predates the feature); a
 late vCPU reply after a timed-out fan-out answers the next command; a pause or
 resume that fails part way leaves the instance state out of step with the vCPUs,
 and a reset is not refused then.
+
+Fixed from this list (branch fix2/unveil-a): the incomplete-reset guard now
+lives on the `Vmm`, is cleared only by a successful reset or mark, and also
+refuses a snapshot; the reset pre-check covers the vsock and net conditions
+(activated, queue count, CID or MAC); a bad `dirty_bitmap_path` is refused
+before the guard is set; the timer check runs before `save_state`, so a refused
+mark sends no vsock transport reset event; the mark commits the devices' dirty
+pages before taking the bitmap; a snapshot into the memory file a marked
+microVM reads pages from is refused (A7).

@@ -202,6 +202,23 @@ impl VirtioDeviceState {
 }
 
 impl VirtioDeviceState {
+    /// Whether [`Self::reset_queues`] would accept a device of `device_type`,
+    /// `activated` or not, with `queues` queues, changing nothing.
+    pub fn check_reset_queues(
+        &self,
+        device_type: VirtioDeviceType,
+        activated: bool,
+        queues: usize,
+    ) -> Result<(), PersistError> {
+        if activated != self.activated
+            || queues != self.queues.len()
+            || device_type != self.device_type
+        {
+            return Err(PersistError::InvalidInput);
+        }
+        Ok(())
+    }
+
     /// Put a live device's queues back to this saved state, in place, for an
     /// in-place reset (`crate::reset`), where the device object outlives the
     /// reset. `queues` and `events` are the device's queues and their kick
@@ -216,12 +233,7 @@ impl VirtioDeviceState {
         events: &[&EventFd],
         mem: &GuestMemoryMmap,
     ) -> Result<(), PersistError> {
-        if activated != self.activated
-            || queues.len() != self.queues.len()
-            || device_type != self.device_type
-        {
-            return Err(PersistError::InvalidInput);
-        }
+        self.check_reset_queues(device_type, activated, queues.len())?;
         let args = QueueConstructorArgs {
             mem: mem.clone(),
             is_activated: self.activated,

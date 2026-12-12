@@ -31,7 +31,7 @@
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 use vm_memory::GuestMemoryRegion;
 
@@ -77,6 +77,8 @@ enum Base {
 struct ReadOnlyMap {
     ptr: *const u8,
     len: usize,
+    /// The mapped file's device and inode.
+    id: (u64, u64),
 }
 
 // SAFETY: the mapping is read-only and owned by this value; sharing a
@@ -89,7 +91,12 @@ impl ReadOnlyMap {
     fn new(file: &File, offset: u64, len: usize) -> std::io::Result<Self> {
         let ptr = sys::mmap_read_shared(file.as_raw_fd(), offset, len)
             .map_err(std::io::Error::from_raw_os_error)?;
-        Ok(Self { ptr, len })
+        let meta = file.metadata()?;
+        Ok(Self {
+            ptr,
+            len,
+            id: (meta.dev(), meta.ino()),
+        })
     }
 }
 
@@ -181,6 +188,15 @@ unsafe fn is_zero(ptr: *const u8, len: usize) -> bool {
 }
 
 impl Pristine {
+    /// Device and inode of the snapshot file that pages not copied at the
+    /// mark are read from, if any.
+    pub(crate) fn base_file(&self) -> Option<(u64, u64)> {
+        match &self.base {
+            Base::File(map) => Some(map.id),
+            _ => None,
+        }
+    }
+
     /// Record `region` as it is now. The vCPUs must be paused and device
     /// emulation stopped.
     pub(crate) fn capture(region: &GuestRegionMmapExt, uffd: UffdMode) -> Self {
@@ -612,6 +628,7 @@ pub(crate) mod verification {
         ReadOnlyMap {
             ptr: mem.leak().as_ptr(),
             len,
+            id: (0, 0),
         }
     }
 

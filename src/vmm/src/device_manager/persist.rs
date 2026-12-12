@@ -733,18 +733,32 @@ impl MMIOVirtioDevices {
                         _ => Err(format!("block {devid} is not virtio-block")),
                     }
                 }
-                VirtioDeviceType::Net => states
-                    .net_devices
-                    .iter()
-                    .any(|s| &s.device_id == devid)
-                    .then_some(())
-                    .ok_or_else(|| format!("no saved state for net {devid}")),
-                VirtioDeviceType::Vsock => states
-                    .vsock_device
-                    .as_ref()
-                    .filter(|s| &s.device_id == devid)
-                    .map(|_| ())
-                    .ok_or_else(|| format!("no saved state for vsock {devid}")),
+                VirtioDeviceType::Net => {
+                    let state = states
+                        .net_devices
+                        .iter()
+                        .find(|s| &s.device_id == devid)
+                        .ok_or_else(|| format!("no saved state for net {devid}"))?;
+                    locked
+                        .as_mut_any()
+                        .downcast_mut::<Net>()
+                        .unwrap()
+                        .check_reset_to(&state.device_state)
+                        .map_err(|err| format!("net {devid}: {err}"))
+                }
+                VirtioDeviceType::Vsock => {
+                    let state = states
+                        .vsock_device
+                        .as_ref()
+                        .filter(|s| &s.device_id == devid)
+                        .ok_or_else(|| format!("no saved state for vsock {devid}"))?;
+                    locked
+                        .as_mut_any()
+                        .downcast_mut::<Vsock<VsockUnixBackend>>()
+                        .unwrap()
+                        .check_reset_to(&state.device_state.frontend)
+                        .map_err(|err| format!("vsock {devid}: {err}"))
+                }
                 other => Err(format!("{other:?} devices cannot be reset in place")),
             }
         })

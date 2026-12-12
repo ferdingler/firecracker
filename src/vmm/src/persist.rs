@@ -155,6 +155,20 @@ pub fn create_snapshot(
     let not_allowed =
         |msg: String| CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(msg));
 
+    // A marked reset reads the pages it did not copy from the snapshot memory
+    // file the VM was loaded from: writing that file would change the mark.
+    if vmm
+        .reset_point
+        .as_ref()
+        .is_some_and(|rp| rp.reads_from(&params.mem_file_path))
+    {
+        return Err(not_allowed(
+            "the memory file is the one the in-place reset mark reads pages from: write the \
+             snapshot to another file, or mark again after loading from another one"
+                .into(),
+        ));
+    }
+
     // A drive with writes since an in-place reset mark has them only in its
     // overlay, so it must be written out; every drive named must exist.
     // Whether a drive has an overlay is asked of the drive, not of the mark:

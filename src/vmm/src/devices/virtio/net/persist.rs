@@ -135,6 +135,21 @@ impl Persist<'_> for Net {
 }
 
 impl Net {
+    /// Whether `reset_to_state(state)` would be accepted, changing nothing.
+    pub fn check_reset_to(
+        &self,
+        state: &NetState,
+    ) -> Result<(), crate::devices::virtio::persist::PersistError> {
+        if state.config_space.guest_mac != self.guest_mac {
+            return Err(crate::devices::virtio::persist::PersistError::InvalidInput);
+        }
+        state.virtio_state.check_reset_queues(
+            VirtioDeviceType::Net,
+            self.is_activated(),
+            self.queues.len(),
+        )
+    }
+
     /// Put this live device back to `state` in place, for an in-place reset
     /// (`crate::reset`). RX buffers already taken from the guest are given
     /// back (the queue rewinds past them), and every frame waiting in the

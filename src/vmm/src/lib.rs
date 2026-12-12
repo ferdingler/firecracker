@@ -335,6 +335,11 @@ pub struct Vmm {
     can_create_diff_snapshots: bool,
     /// The in-place reset point, if one is marked. See [`reset`].
     pub reset_point: Option<Box<reset::ResetPoint>>,
+    /// A reset failed part way: the microVM is partly reset and must not be
+    /// resumed or snapshotted until a reset or a mark succeeds (R7). Kept
+    /// here, not in the reset point, so a mark that fails after dropping the
+    /// reset point cannot lose it.
+    pub(crate) reset_incomplete: bool,
 }
 
 impl Vmm {
@@ -519,6 +524,12 @@ impl Vmm {
             ));
         }
 
+        if self.reset_incomplete {
+            return Err(MicrovmStateError::NotAllowed(
+                "an in-place reset failed part way: reset or mark again before a snapshot".into(),
+            ));
+        }
+
         if snapshot_type == SnapshotType::Diff && !self.can_create_diff_snapshots {
             return Err(MicrovmStateError::NotAllowed(
                 "Diff snapshots are not allowed after hot-plugging passthrough or vhost-user \
@@ -532,7 +543,7 @@ impl Vmm {
 
     /// Sends a resume command to the vCPUs.
     pub fn resume_vm(&mut self) -> Result<(), VmmError> {
-        if self.reset_point.as_ref().is_some_and(|rp| rp.incomplete) {
+        if self.reset_incomplete {
             return Err(VmmError::Reset(
                 "an in-place reset failed part way: reset or mark again before resuming".into(),
             ));

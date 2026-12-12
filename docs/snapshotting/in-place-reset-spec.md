@@ -86,7 +86,8 @@ drive is marked, a new `path_on_host` for it is refused.
 
 A mark that fails after these checks (a system call failing) leaves no mark and
 no overlay. A reset that fails part way leaves the microVM paused, partly reset:
-it must be marked or reset again, or discarded; resuming it is refused.
+it must be marked or reset again, or discarded; resuming it or taking a snapshot
+of it is refused.
 
 ### R8. Memory safety
 
@@ -127,7 +128,7 @@ host.
   write-protects the pages it clears, and a TLB flush follows when any page is
   write-protected.
 - **A7. Stable memory sources**: the snapshot memory file of a File-restored
-  microVM does not change while marked; with `uffd_refetch`, the page fault
+  microVM does not change while marked (a snapshot into that file is refused); with `uffd_refetch`, the page fault
   handler serves a page from the snapshot again after `UFFD_EVENT_REMOVE`.
 - **A8. Stable backing files**: nothing else writes a marked drive's backing
   file, and its directory stays writable and on the same filesystem.

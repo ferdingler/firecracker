@@ -129,6 +129,21 @@ impl<B> Vsock<B>
 where
     B: VsockBackend + 'static + Debug,
 {
+    /// Whether `reset_to_state(state)` would be accepted, changing nothing.
+    pub fn check_reset_to(
+        &self,
+        state: &VsockFrontendState,
+    ) -> Result<(), crate::devices::virtio::persist::PersistError> {
+        if state.cid != self.cid() {
+            return Err(crate::devices::virtio::persist::PersistError::InvalidInput);
+        }
+        state.virtio_state.check_reset_queues(
+            VirtioDeviceType::Vsock,
+            self.is_activated(),
+            self.queues.len(),
+        )
+    }
+
     /// Put this live device back to `state` in place, for an in-place reset
     /// (`crate::reset`). The queues, features and the transport-reset gate go
     /// back to the mark, and every connection the backend holds is closed:

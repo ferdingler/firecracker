@@ -331,7 +331,7 @@ fn test_refused_reset_changes_nothing() {
     mem.read_slice(&mut bytes, addr).unwrap();
     assert_eq!(bytes, [0xa5; 16], "a refused reset put memory back");
     // Nothing started, so the VM is not held back from running.
-    assert!(!rig.vmm().reset_point.as_ref().unwrap().incomplete);
+    assert!(!rig.vmm().reset_incomplete);
 }
 
 /// After a reset failed part way the VM is not resumed until a reset
@@ -341,7 +341,7 @@ fn test_resume_refused_after_failed_reset() {
     let rig = rig();
     rig.vmm().mark_reset_point(&MarkParams::default()).unwrap();
     let bad = ResetParams {
-        dirty_bitmap_path: Some("/nonexistent-dir/dirty.bitmap".into()),
+        dirty_bitmap_path: Some("/dev/full".into()),
         ..Default::default()
     };
     rig.vmm().reset_to_mark(&bad).unwrap_err();
@@ -357,6 +357,161 @@ fn test_resume_refused_after_failed_reset() {
     assert_eq!(rig.vmm().instance_info.state, crate::VmState::Paused);
 
     rig.vmm().reset_to_mark(&ResetParams::default()).unwrap();
+    rig.vmm().resume_vm().unwrap();
+    rig.vmm().stop(FcExitCode::Ok);
+}
+
+/// Group g1 (incomplete-reset guard lost): a reset failed part way; a mark
+/// that then fails after the old mark was dropped must not make the partly
+/// reset VM resumable (R5/R7: "resuming it is refused").
+#[test]
+fn test_g1_failed_mark_after_failed_reset_keeps_resume_refused() {
+    // Drive `b`'s file is /dev/full: writing its overlay out at a re-mark fails.
+    let rig = rig_with(Some("/dev/full"));
+    rig.vmm().mark_reset_point(&MarkParams::default()).unwrap();
+    let bad = ResetParams {
+        dirty_bitmap_path: Some("/dev/full".into()),
+        ..Default::default()
+    };
+    rig.vmm().reset_to_mark(&bad).unwrap_err();
+    assert!(
+        rig.vmm().resume_vm().is_err(),
+        "precondition: resume refused"
+    );
+    // The re-mark fails after the old mark was dropped.
+    rig.vmm()
+        .mark_reset_point(&MarkParams::default())
+        .unwrap_err();
+    let r = rig.vmm().resume_vm();
+    assert!(
+        r.is_err(),
+        "resume of a partly reset VM was allowed after a failed mark (state {:?})",
+        rig.vmm().instance_info.state
+    );
+}
+
+/// Group g1 (c2): a snapshot of a VM whose reset failed part way (memory at
+/// the mark, registers from the run) must be refused.
+#[test]
+fn test_g1_snapshot_of_partly_reset_vm_refused() {
+    let rig = rig();
+    rig.vmm().mark_reset_point(&MarkParams::default()).unwrap();
+    let bad = ResetParams {
+        dirty_bitmap_path: Some("/dev/full".into()),
+        ..Default::default()
+    };
+    rig.vmm().reset_to_mark(&bad).unwrap_err();
+    let snap_dir = TempDir::new().unwrap();
+    let params = CreateSnapshotParams {
+        snapshot_type: SnapshotType::Full,
+        snapshot_path: snap_dir.as_path().join("vmstate"),
+        mem_file_path: snap_dir.as_path().join("mem"),
+        sync_snapshot_files: false,
+        drive_outputs: Vec::new(),
+    };
+    let mut vmm = rig.vmm();
+    let vm_info = VmInfo::from(&*vmm);
+    let r = create_snapshot(&mut vmm, &vm_info, &params);
+    assert!(r.is_err(), "snapshot of a partly reset VM was written");
+}
+
+/// R1/R5, unveil reset-mark-transactions g6 (cex c9): a device writes its used ring
+/// after the last snapshot and before the mark. A mark does not report those
+/// queue pages to the dirty bitmap (devices do so only when committed), so
+/// the pages a later reset leaves out of the dirty log are also missing from
+/// the base set. A Diff snapshot taken after the reset must still hold the
+/// used ring as it was at the mark.
+#[test]
+fn test_diff_after_reset_keeps_used_ring_written_before_mark() {
+    use std::os::unix::fs::FileExt;
+
+    let rig = rig();
+    let (mem, vq) = (rig.mem, rig.vq);
+
+    // The guest makes one write request available: header, data and
+    // descriptors, avail ring. Taken before the Full snapshot below, so they
+    // are not dirty after it.
+    mem.write_obj(VIRTIO_BLK_T_OUT, GuestAddress(HEADER))
+        .unwrap();
+    mem.write_obj(0u32, GuestAddress(HEADER + 4)).unwrap();
+    mem.write_obj(0u64, GuestAddress(HEADER + 8)).unwrap();
+    mem.write_obj(0xffu8, GuestAddress(STATUS)).unwrap();
+    mem.write_slice(&[0x77; 4096], GuestAddress(DATA)).unwrap();
+    vq.dtable[0].set(HEADER, 16, VIRTQ_DESC_F_NEXT, 1);
+    vq.dtable[1].set(DATA, 4096, VIRTQ_DESC_F_NEXT, 2);
+    vq.dtable[2].set(STATUS, 1, VIRTQ_DESC_F_WRITE, 0);
+    vq.avail.ring[0].set(0);
+    vq.avail.idx.set(1);
+
+    let snap_dir = TempDir::new().unwrap();
+    let params = |ty: SnapshotType, n: &str| CreateSnapshotParams {
+        snapshot_type: ty,
+        snapshot_path: snap_dir.as_path().join(format!("vmstate-{n}")),
+        mem_file_path: snap_dir.as_path().join(format!("mem-{n}")),
+        sync_snapshot_files: false,
+        drive_outputs: Vec::new(),
+    };
+    {
+        let mut vmm = rig.vmm();
+        let vm_info = VmInfo::from(&*vmm);
+        create_snapshot(&mut vmm, &vm_info, &params(SnapshotType::Full, "full")).unwrap();
+    }
+
+    // The device serves the request (as when the guest was running): it
+    // writes the used ring and the status byte.
+    rig.vmm()
+        .device_manager
+        .for_each_writable_drive(|id, block| {
+            if id == "a" {
+                block.process_virtio_queues().unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(vq.used.idx.get(), 1, "write not completed");
+
+    // Mark, then reset at once: nothing else changes.
+    rig.vmm().mark_reset_point(&MarkParams::default()).unwrap();
+    rig.vmm().reset_to_mark(&ResetParams::default()).unwrap();
+    assert_eq!(vq.used.idx.get(), 1, "the reset changed the used ring");
+
+    let diff = params(SnapshotType::Diff, "diff");
+    {
+        let mut vmm = rig.vmm();
+        let vm_info = VmInfo::from(&*vmm);
+        create_snapshot(&mut vmm, &vm_info, &diff).unwrap();
+    }
+
+    // The used ring's index and first element, live and in the Diff file.
+    let used = vq.used.idx.location.0;
+    let mut live = [0u8; 16];
+    mem.read_slice(&mut live, GuestAddress(used)).unwrap();
+    let mut saved = [0u8; 16];
+    std::fs::File::open(&diff.mem_file_path)
+        .unwrap()
+        .read_exact_at(&mut saved, used - crate::arch::DRAM_MEM_START)
+        .unwrap();
+    assert_ne!(live, [0u8; 16], "the used ring is empty");
+    assert_eq!(
+        saved, live,
+        "the Diff snapshot lacks the used ring page the device wrote before the mark"
+    );
+    rig.vmm().stop(FcExitCode::Ok);
+}
+
+/// A reset whose `dirty_bitmap_path` cannot be written is refused before
+/// anything changes: the paused microVM stays resumable.
+#[test]
+fn test_bad_bitmap_path_is_a_clean_refusal() {
+    let rig = rig();
+    rig.vmm().mark_reset_point(&MarkParams::default()).unwrap();
+    let bad = ResetParams {
+        dirty_bitmap_path: Some("/nonexistent-dir/dirty.bitmap".into()),
+        ..Default::default()
+    };
+    let e = rig.vmm().reset_to_mark(&bad).unwrap_err();
+    assert!(e.to_string().contains("dirty.bitmap"), "{e}");
+    assert!(!rig.vmm().reset_incomplete);
     rig.vmm().resume_vm().unwrap();
     rig.vmm().stop(FcExitCode::Ok);
 }

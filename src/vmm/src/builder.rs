@@ -388,6 +388,7 @@ pub fn build_microvm_for_boot(
         device_manager,
         can_create_diff_snapshots: true,
         reset_point: None,
+        reset_incomplete: false,
     };
     let vmm = Arc::new(Mutex::new(vmm));
 
@@ -658,6 +659,7 @@ pub fn build_microvm_from_snapshot(
         device_manager,
         can_create_diff_snapshots: true,
         reset_point: None,
+        reset_incomplete: false,
     };
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
@@ -1081,6 +1083,7 @@ pub(crate) mod tests {
             device_manager: default_device_manager(),
             can_create_diff_snapshots: true,
             reset_point: None,
+            reset_incomplete: false,
         }
     }
 
@@ -1105,6 +1108,7 @@ pub(crate) mod tests {
             device_manager,
             can_create_diff_snapshots: true,
             reset_point: None,
+            reset_incomplete: false,
         }
     }
 

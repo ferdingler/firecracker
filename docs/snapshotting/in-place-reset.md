@@ -25,8 +25,9 @@ Both requests need the microVM to be paused, except a reset with
   whole cycle (about 0.3 ms less than three). If the reset fails it stays
   paused. A reset refused before it changes anything (a drive or device is not
   as the mark left it) changes nothing. One that fails part way leaves the
-  microVM partly reset: resuming it is refused until a reset succeeds or the
-  microVM is marked again. A mark that fails after its checks leaves no mark and
+  microVM partly reset: resuming it or taking a snapshot of it is refused until a
+  reset succeeds or the microVM is marked again. An unwritable
+  `dirty_bitmap_path` is a refusal before anything changes. A mark that fails after its checks leaves no mark and
   no overlay.
 - While a drive is marked, `PATCH /drives/{id}` with a new `path_on_host` is
   refused.
@@ -116,7 +117,8 @@ The mark copies only the guest pages it cannot get back another way, found from
   and maps the file read-only to take the rest back from. That mapping shares
   the page cache with the guest's own, so it costs no private memory. The
   snapshot memory file must not change while the reset point is in use, which
-  the restored microVM already needs: do not write a new snapshot into it.
+  the restored microVM already needs: a snapshot into it is refused while a
+  reset point is marked.
 - **Booted microVM.** A page the guest never touched reads as zero, so only the
   pages present (or swapped out) are copied.
 - **Restored with the UFFD backend**, when the page fault handler serves a page

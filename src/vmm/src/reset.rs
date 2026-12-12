@@ -32,6 +32,7 @@
 //! as it was at the mark, so a diff snapshot taken later is relative to the
 //! snapshot the VM ran from at the mark. See `docs/snapshotting/in-place-reset.md`.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -72,15 +73,24 @@ pub struct ResetPoint {
     /// hot: it is left writable (no write-protect fault) and compared with
     /// its marked contents on every reset.
     hot: Option<std::sync::Mutex<Vec<Vec<u8>>>>,
-    /// A reset failed part way: the microVM is partly reset and must not be
-    /// resumed until a reset succeeds or it is marked again (R7).
-    pub(crate) incomplete: bool,
 }
 
 impl ResetPoint {
     /// Whether the drive `id` is marked (has an overlay since the mark).
     pub fn has_drive(&self, id: &str) -> bool {
         self.disks.iter().any(|d| d == id)
+    }
+
+    /// Whether `path` is a file the reset reads guest pages from (the
+    /// snapshot memory file the VM was loaded from, A7): writing it would
+    /// change what a later reset restores.
+    pub fn reads_from(&self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let id = (meta.dev(), meta.ino());
+        let pristine = self.pristine.lock().expect("Poisoned lock");
+        pristine.iter().any(|p| p.base_file() == Some(id))
     }
 }
 
@@ -533,20 +543,17 @@ impl Vmm {
                 "in-place reset needs dirty page tracking (track_dirty_pages)",
             ));
         }
-        // Saving the state changes nothing, so it goes first: if it fails,
-        // the microVM and an earlier mark are as they were.
-        let vm_info = VmInfo::from(&*self);
-        let mut state = self
-            .save_state(&vm_info)
-            .map_err(|e| err(format!("saving state: {e}")))?;
         // KVM ignores a write of an arch timer interrupt's active bit, so a
         // mark taken while a guest handles one could not be restored (a
         // reset re-initializes such a vCPU, which ends the interrupt, A5).
         // Refuse it: the caller resumes the microVM briefly and marks again.
+        // This goes before `save_state`, whose `prepare_save` publishes a
+        // vsock `TRANSPORT_RESET` event to the guest: a refused mark must not.
         #[cfg(target_arch = "aarch64")]
         {
-            let mpidrs: Vec<u64> = state
-                .vcpu_states
+            let mpidrs: Vec<u64> = kvm_vm
+                .save_vcpu_states()
+                .map_err(|e| err(format!("saving vCPU state: {e}")))?
                 .iter()
                 .map(|v| crate::kvm_mpidr(v.mpidr))
                 .collect();
@@ -561,6 +568,12 @@ impl Vmm {
                 )));
             }
         }
+        // Saving the state is the last step that can refuse the mark and
+        // changes nothing but what the devices publish to the guest.
+        let vm_info = VmInfo::from(&*self);
+        let mut state = self
+            .save_state(&vm_info)
+            .map_err(|e| err(format!("saving state: {e}")))?;
         let vcpus = std::mem::take(&mut state.vcpu_states)
             .into_iter()
             .map(Arc::new)
@@ -615,6 +628,10 @@ impl Vmm {
             .lock()
             .expect("Poisoned lock")
             .take();
+        // Devices report their queue writes to the bitmap only when
+        // committed: without this the pages a device wrote since the last
+        // snapshot would be missing from `base_dirty`.
+        self.device_manager.commit_dirty();
         let base_dirty = match kvm_vm.take_dirty_bitmap() {
             Ok(base_dirty) => base_dirty,
             Err(e) => return Err(self.end_overlays(e.into())),
@@ -633,8 +650,9 @@ impl Vmm {
             base_dirty,
             disks,
             hot: params.hot_pages.then(|| std::sync::Mutex::new(hot)),
-            incomplete: false,
         }));
+        // A successful mark ends the partly reset state of a failed reset.
+        self.reset_incomplete = false;
         Ok(())
     }
 
@@ -703,15 +721,21 @@ impl Vmm {
             .as_ref()
             .ok_or_else(|| err("no reset point is marked"))?;
         self.check_reset_ready(rp).map_err(err)?;
+        // The bitmap output is written part way through: a path that cannot
+        // be written is refused now, before anything changes.
+        if let Some(path) = &params.dirty_bitmap_path {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|e| err(format!("{}: {e}", path.display())))?;
+        }
         // From here the reset changes the microVM; until it has succeeded
         // the microVM is partly reset and must not be resumed (R7).
-        if let Some(rp) = self.reset_point.as_mut() {
-            rp.incomplete = true;
-        }
+        self.reset_incomplete = true;
         let stats = self.reset_apply(params)?;
-        if let Some(rp) = self.reset_point.as_mut() {
-            rp.incomplete = false;
-        }
+        self.reset_incomplete = false;
         Ok(stats)
     }
 
