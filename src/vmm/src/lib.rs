@@ -575,7 +575,14 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
-        kvm_vm.pause_vcpus()?;
+        if let Err(err) = kvm_vm.pause_vcpus() {
+            // Some vCPUs may be parked now. Run them again so the state stays true (the
+            // state is still Running); if that fails too, only part of the guest runs and
+            // the microVM must not be reset or marked, which the vCPUs' paused flags
+            // already ensure.
+            let _ = kvm_vm.resume_vcpus();
+            return Err(err);
+        }
         self.instance_info.state = VmState::Paused;
         Ok(())
     }
