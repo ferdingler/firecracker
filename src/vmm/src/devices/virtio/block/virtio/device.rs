@@ -1058,12 +1058,20 @@ impl VirtioDevice for VirtioBlock {
                 // Wait for the I/O in flight here, where guest memory is
                 // known, so what reads wrote is marked dirty and an
                 // in-place reset puts it back.
-                worker
+                if let Err(err) = worker
                     .resources
                     .disk
                     .file_engine
                     .drain_for_reset(&worker.active_state.mem)
-                    .expect("Failed to reset block IO engine");
+                {
+                    // The guest chooses when to reset, so this must not take
+                    // the VMM down. As for a vhost-user drive, report the reset
+                    // as failed and leave the device as it was; the requests
+                    // that could not be waited for stay on the ring.
+                    error!("Failed to wait for block I/O in flight at reset: {err:?}");
+                    self.state = BlockRuntimeState::Inline(worker);
+                    return false;
+                }
                 (vec![worker.resources], Vec::new())
             }
             BlockRuntimeState::Configuring(resources, worker_handles) => {
