@@ -108,53 +108,51 @@ starting the overlay), and kicking vCPUs during a reset had no violation.
 
 A second run with the same settings checked the code with the fixes above in
 place. It found 16 more findings, all reproduced by a failing test and
-agent-confirmed (5 medium, 11 low; none high), in 14 root causes. Seven come
-from the fixes themselves; the rest are older gaps the first run did not model.
-None is fixed yet.
+agent-confirmed (5 medium, 11 low; none high), in 14 root causes. Seven came
+from the fixes themselves; the rest were older gaps the first run did not model.
+All are fixed, each with a regression test adapted from its reproduction.
 
 Medium:
 
-- **The incomplete-reset guard lives in the reset point** (72b52435a): a failed
-  mark after a failed reset drops it, so `Resume` runs a partly reset microVM,
-  and a snapshot of a partly reset microVM is not refused.
-- **The reset pre-check misses vsock and net conditions** (72b52435a): a reset
-  those devices refuse still fails after memory and drives were put back.
-- **A Diff snapshot after a reset misses a used-ring page** a device wrote
-  before the mark: the mark takes its dirty bitmap without committing the
-  devices' dirty pages first.
+- **The incomplete-reset guard lived in the reset point** (72b52435a): a failed
+  mark after a failed reset dropped it, so `Resume` ran a partly reset microVM,
+  and a snapshot of a partly reset microVM was not refused. *Fixed:* the guard
+  is on the `Vmm`, cleared only by a successful reset or mark, and refuses a
+  snapshot too.
+- **The reset pre-check missed vsock and net conditions** (72b52435a), so a
+  reset those devices refuse failed after memory and drives were put back.
+  *Fixed:* it checks them (activated, queue count, CID or MAC).
+- **A Diff snapshot after a reset missed a used-ring page** a device wrote
+  before the mark. *Fixed:* the mark commits the devices' dirty pages before
+  taking its bitmap.
 - **A partial async write that skipped its copy-up** behind a whole-chunk write
-  that then failed marks the chunk dirty with stale bytes in the rest of it
+  that then failed marked the chunk dirty with stale bytes in the rest of it
   (ec8c13697). *Fixed:* when the last write holding a chunk ends, the bytes no
-  successful write covered are copied up from the backing file before the chunk
-  is marked.
+  successful write covered are copied up before the chunk is marked.
 
-Low: a bad `dirty_bitmap_path` makes the microVM unresumable; a mark refused by
-the timer check has already sent the vsock transport reset event (4f6f801cf),
-and a mark with no free event buffer sends none while the reset still drops the
-connections (*fixed:* the reset sends the event, or when the guest posts a
-buffer); a Diff snapshot into the loaded memory file changes what a later
-reset restores (A7); a `PATCH /drives` whose drain fails drops in-flight writes
-(ec8c13697; *fixed:* the update is refused); the reset leaves
-`config.rate_limiter` and `discard_supported` stale (*fixed*); a failed drain in
-a guest device reset panics (predates the feature; *fixed:* the reset fails
-instead, as for a vhost-user drive); a
-late vCPU reply after a timed-out fan-out answers the next command; a pause or
-resume that fails part way leaves the instance state out of step with the vCPUs,
-and a reset is not refused then.
+Low, all fixed:
 
-Fixed from this list (branch fix2/unveil-a): the incomplete-reset guard now
-lives on the `Vmm`, is cleared only by a successful reset or mark, and also
-refuses a snapshot; the reset pre-check covers the vsock and net conditions
-(activated, queue count, CID or MAC); a bad `dirty_bitmap_path` is refused
-before the guard is set; the timer check runs before `save_state`, so a refused
-mark sends no vsock transport reset event; the mark commits the devices' dirty
-pages before taking the bitmap; a snapshot into the memory file a marked
-microVM reads pages from is refused (A7).
+- A bad `dirty_bitmap_path` made the microVM unresumable: it is now opened
+  before anything changes.
+- A mark refused by the timer check had already sent the vsock transport reset
+  event (4f6f801cf): the check runs before the state is saved.
+- A mark with no free vsock event buffer sent no transport reset event while the
+  reset still dropped the connections: the reset sends it, or sends it when the
+  guest next posts a buffer.
+- A snapshot into the memory file a marked microVM reads pages from changed what
+  a later reset restores (A7): such a snapshot is refused.
+- A `PATCH /drives` whose async drain failed dropped in-flight writes
+  (ec8c13697): the update is refused.
+- The reset left the drive's configured rate limiter and `discard_supported`
+  stale: both are restored.
+- A failed drain in a guest device reset panicked (predates the feature): the
+  device reset fails instead, as for a vhost-user drive.
+- A late vCPU reply after a timed-out fan-out answered the next command: every
+  event carries a sequence number the reply echoes, and mismatched replies are
+  dropped (`Exited` replies are still kept).
+- A pause or resume that failed part way left the instance state out of step
+  with the vCPUs, and a reset was not refused then: a failed resume pauses the
+  vCPUs again, and a mark or reset is refused unless every vCPU is known paused.
 
-*Fixed (vCPU fan-out):* every event sent to a vCPU thread carries a sequence
-number and the thread's reply echoes it, so a late reply to an earlier command
-is dropped instead of read as the answer to a later one (`Exited` replies are
-still kept). Each vCPU handle also tracks whether its latest `Pause`/`Resume`
-was a `Pause` the thread answered. A resume that fails part way pauses the
-vCPUs again (and leaves the state `Running` if that fails too), and a mark or
-reset is refused unless every vCPU is known paused.
+Found while fixing: the base file's id was read after it was mapped, so a
+failure leaked the mapping; it is now read first.
