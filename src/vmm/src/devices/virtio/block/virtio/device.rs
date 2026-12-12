@@ -200,6 +200,13 @@ impl DiskProperties {
         disk_image_path: String,
         is_disk_read_only: bool,
     ) -> Result<PreparedDisk, VirtioBlockError> {
+        crate::utils::failpoint::failpoint!(
+            "patch:open",
+            VirtioBlockError::BackingFile(
+                std::io::Error::from_raw_os_error(libc::EIO),
+                disk_image_path
+            )
+        );
         let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
         let image_id = Self::build_disk_image_id(&disk_image);
 
@@ -209,7 +216,20 @@ impl DiskProperties {
         // size of the descriptor file, so the engine has to be rebuilt instead.
         let image_format = DiskImageFormat::from(&self.file_engine);
         let (engine, disk_size) = if image_format == DiskImageFormat::Raw {
+            crate::utils::failpoint::failpoint!(
+                "patch:size",
+                VirtioBlockError::BackingFile(
+                    std::io::Error::from_raw_os_error(libc::EIO),
+                    disk_image_path
+                )
+            );
             let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
+            crate::utils::failpoint::failpoint!(
+                "patch:engine",
+                VirtioBlockError::FileEngine(block_io::BlockIoError::Vmdk(
+                    block_io::VmdkIoError::UnsupportedOperation
+                ))
+            );
             let file = self
                 .file_engine
                 .prepare_file_path(disk_image)

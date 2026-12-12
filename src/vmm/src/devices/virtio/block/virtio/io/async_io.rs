@@ -256,9 +256,17 @@ impl AsyncFileEngine {
     /// overlay registered.
     pub fn start_overlay(&mut self, size: u64, dir: &Path) -> Result<(), AsyncIoError> {
         if let Some(overlay) = self.overlay.as_mut() {
+            crate::utils::failpoint::failpoint!(
+                "overlay:restart_copy",
+                AsyncIoError::Overlay(std::io::Error::from_raw_os_error(libc::EIO))
+            );
             overlay
                 .copy_dirty_to(&self.file)
                 .map_err(AsyncIoError::Overlay)?;
+            crate::utils::failpoint::failpoint!(
+                "overlay:restart_sync",
+                AsyncIoError::SyncAll(std::io::Error::from_raw_os_error(libc::EIO))
+            );
             self.file.sync_data().map_err(AsyncIoError::SyncAll)?;
             overlay.clear();
             return Ok(());
@@ -266,6 +274,10 @@ impl AsyncFileEngine {
         if self.ring.num_ops() != 0 {
             return Err(AsyncIoError::InFlight(self.ring.num_ops()));
         }
+        crate::utils::failpoint::failpoint!(
+            "overlay:create",
+            AsyncIoError::Overlay(std::io::Error::from_raw_os_error(libc::EIO))
+        );
         let overlay = Overlay::create(dir, size).map_err(AsyncIoError::Overlay)?;
         self.ring = Self::new_ring(
             vec![&self.file, &overlay.file],
@@ -283,9 +295,17 @@ impl AsyncFileEngine {
             if self.ring.num_ops() != 0 {
                 return Err(AsyncIoError::InFlight(self.ring.num_ops()));
             }
+            crate::utils::failpoint::failpoint!(
+                "overlay:end_copy",
+                AsyncIoError::Overlay(std::io::Error::from_raw_os_error(libc::EIO))
+            );
             overlay
                 .copy_dirty_to(&self.file)
                 .map_err(AsyncIoError::Overlay)?;
+            crate::utils::failpoint::failpoint!(
+                "overlay:end_sync",
+                AsyncIoError::SyncAll(std::io::Error::from_raw_os_error(libc::EIO))
+            );
             self.file.sync_data().map_err(AsyncIoError::SyncAll)?;
             self.overlay = None;
         }
@@ -515,6 +535,10 @@ impl AsyncFileEngine {
     /// timeline. Guest memory the reads wrote is still marked dirty, so the
     /// reset puts it back.
     pub fn drain_for_reset(&mut self, mem: &GuestMemoryMmap) -> Result<(), AsyncIoError> {
+        crate::utils::failpoint::failpoint!(
+            "reset:drain_async",
+            AsyncIoError::IoUring(IoUringError::FullCQueue)
+        );
         self.ring
             .submit_and_wait_all()
             .map_err(AsyncIoError::IoUring)?;

@@ -634,6 +634,10 @@ impl Vmm {
         // state before we save device state, that interrupt will never be delivered to the guest
         // upon resuming from the snapshot.
         let device_states = self.device_manager.save();
+        crate::utils::failpoint::failpoint!(
+            "mark:save_state",
+            MicrovmStateError::NotAllowed("injected failure".into())
+        );
         let kvm_vm = self
             .vm
             .as_kvm()

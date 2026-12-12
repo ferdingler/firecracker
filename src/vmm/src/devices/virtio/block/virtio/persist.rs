@@ -126,6 +126,10 @@ impl VirtioBlock {
     /// backing file.
     pub fn start_overlay(&mut self) -> Result<(), String> {
         let id = self.config.drive_id.clone();
+        crate::utils::failpoint::failpoint!(
+            "drive:start_overlay",
+            format!("drive {id}: injected failure")
+        );
         // The overlay goes next to the backing file, found from the path
         // Firecracker opened it by, which is valid in its (possibly
         // jailed) root.
@@ -149,6 +153,10 @@ impl VirtioBlock {
     /// Does nothing for a drive without one.
     pub fn end_overlay(&mut self) -> Result<(), String> {
         let id = self.config.drive_id.clone();
+        crate::utils::failpoint::failpoint!(
+            "drive:end_overlay",
+            format!("drive {id}: injected failure")
+        );
         match self.inline_worker() {
             Some(worker) => worker
                 .resources
@@ -167,6 +175,7 @@ impl VirtioBlock {
     /// back with the rest.
     pub fn drain_for_reset(&mut self) -> Result<(), String> {
         let id = self.config.drive_id.clone();
+        crate::utils::failpoint::failpoint!("reset:drain", format!("drive {id}: injected failure"));
         let Some(worker) = self.inline_worker() else {
             return Ok(());
         };
@@ -184,6 +193,10 @@ impl VirtioBlock {
     /// again. Returns the bytes dropped.
     pub fn reset_overlay(&mut self) -> Result<u64, String> {
         let id = self.config.drive_id.clone();
+        crate::utils::failpoint::failpoint!(
+            "reset:drive_overlay",
+            format!("drive {id}: injected failure")
+        );
         self.inline_worker()
             .and_then(|worker| worker.resources.disk.file_engine.reset_overlay())
             .ok_or_else(|| format!("drive {id} was not marked"))
@@ -280,6 +293,10 @@ impl VirtioBlock {
             )
             .map_err(VirtioBlockError::Persist)?;
         resources.is_io_engine_throttled = false;
+        crate::utils::failpoint::failpoint!(
+            "reset:block_limiter",
+            VirtioBlockError::Persist(PersistError::InvalidInput)
+        );
         // Derived from the acked features at activation (`activate`).
         worker.discard_supported =
             state.virtio_state.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0;

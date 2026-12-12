@@ -210,6 +210,7 @@ fn reset_memory_from(
 ) -> Result<(), VmmError> {
     let page = host_page_size();
     if let Some(path) = &params.dirty_bitmap_path {
+        crate::utils::failpoint::failpoint!("reset:write_bitmap", err("injected failure"));
         write_bitmap(path, dirty).map_err(|e| err(format!("{}: {e}", path.display())))?;
     }
     let mut pristine = rp.pristine.lock().expect("Poisoned lock");
@@ -223,6 +224,7 @@ fn reset_memory_from(
             if !plugged {
                 continue;
             }
+            crate::utils::failpoint::failpoint!("reset:slot", err("injected failure"));
             let words = &bits[region.slot_words(i)];
             let dst = slot.slice.ptr_guard_mut().as_ptr();
             // SAFETY: `dst` is the slot's memory, `slot.slice.len()` bytes,
@@ -441,6 +443,7 @@ fn reset_memory_hot_from(
         }
     }
     if let Some(path) = &params.dirty_bitmap_path {
+        crate::utils::failpoint::failpoint!("reset:write_bitmap", err("injected failure"));
         write_bitmap(path, cand).map_err(|e| err(format!("{}: {e}", path.display())))?;
     }
 
@@ -452,6 +455,7 @@ fn reset_memory_hot_from(
         let src = &mut pristine[r];
         let hist_r = &mut hot[r];
         for (slot_nr, i, mut log) in region_logs {
+            crate::utils::failpoint::failpoint!("reset:slot", err("injected failure"));
             let slot = region.mem_slot(slot_nr);
             let base = i * region.slot_size;
             let first_page = base / page;
@@ -483,6 +487,7 @@ fn reset_memory_hot_from(
     force_tlb_flush(&mut clears, any_logged);
     for (slot, npages, mut bits) in clears {
         if bits.iter().any(|w| *w != 0) {
+            crate::utils::failpoint::failpoint!("reset:clear_dirty_log", err("injected failure"));
             kvm_vm
                 .clear_dirty_log(slot, &mut bits, npages)
                 .map_err(VmError::GetDirtyLog)?;
@@ -565,12 +570,14 @@ impl Vmm {
         // vsock `TRANSPORT_RESET` event to the guest: a refused mark must not.
         #[cfg(target_arch = "aarch64")]
         {
+            crate::utils::failpoint::failpoint!("mark:vcpu_states", err("injected failure"));
             let mpidrs: Vec<u64> = kvm_vm
                 .save_vcpu_states()
                 .map_err(|e| err(format!("saving vCPU state: {e}")))?
                 .iter()
                 .map(|v| crate::kvm_mpidr(v.mpidr))
                 .collect();
+            crate::utils::failpoint::failpoint!("mark:timer_active", err("injected failure"));
             let active = kvm_vm
                 .get_irqchip()
                 .timer_active(&mpidrs)
@@ -756,6 +763,7 @@ impl Vmm {
         // The bitmap output is written part way through: a path that cannot
         // be written is refused now, before anything changes.
         if let Some(path) = &params.dirty_bitmap_path {
+            crate::utils::failpoint::failpoint!("reset:bitmap_open", err("injected failure"));
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -834,6 +842,8 @@ impl Vmm {
         // A vCPU paused while its guest handled an arch timer interrupt
         // must be re-initialized: nothing else ends that interrupt.
         #[cfg(target_arch = "aarch64")]
+        crate::utils::failpoint::failpoint!("reset:timer_active", err("injected failure"));
+        #[cfg(target_arch = "aarch64")]
         let reinit = kvm_vm
             .get_irqchip()
             .timer_active(&mpidrs)
@@ -844,6 +854,7 @@ impl Vmm {
         kvm_vm.reset_vcpus(&rp.vcpus, &reinit)?;
         #[cfg(target_arch = "aarch64")]
         {
+            crate::utils::failpoint::failpoint!("reset:gic", err("injected failure"));
             kvm_vm
                 .get_irqchip()
                 .reset_device(&mpidrs, &rp.state.vm_state.gic)

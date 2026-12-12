@@ -3,6 +3,8 @@
 
 /// Module with helpers to read/write bytes into slices
 pub mod byte_order;
+/// Named failure points for tests of the in-place reset
+pub(crate) mod failpoint;
 /// Module with network related helpers
 pub mod net;
 /// Module with external libc functions

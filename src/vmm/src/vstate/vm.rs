@@ -381,14 +381,17 @@ impl KvmVm {
 
     /// Sends a pause event to all vCPUs and waits for acknowledgement.
     pub fn pause_vcpus(&self) -> Result<(), crate::VmmError> {
+        crate::utils::failpoint::failpoint!("vcpu:pause_send", crate::VmmError::VcpuMessage);
         let mut handles = self.vcpus_handles();
         handles
             .iter_mut()
             .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Pause))
             .map_err(|_| crate::VmmError::VcpuMessage)?;
 
-        if self
-            .collect_responses(&mut handles)
+        let responses = self.collect_responses(&mut handles);
+        // The replies are read; a vCPU reporting a failure is simulated here.
+        crate::utils::failpoint::failpoint!("vcpu:pause_reply", crate::VmmError::VcpuMessage);
+        if responses
             .iter()
             .any(|response| !matches!(response, Ok(crate::VcpuResponse::Paused)))
         {
@@ -454,14 +457,16 @@ impl KvmVm {
 
     /// Sends a resume event to all vCPUs and waits for acknowledgement.
     pub fn resume_vcpus(&self) -> Result<(), crate::VmmError> {
+        crate::utils::failpoint::failpoint!("vcpu:resume_send", crate::VmmError::VcpuMessage);
         let mut handles = self.vcpus_handles();
         handles
             .iter_mut()
             .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Resume))
             .map_err(|_| crate::VmmError::VcpuMessage)?;
 
-        if self
-            .collect_responses(&mut handles)
+        let responses = self.collect_responses(&mut handles);
+        crate::utils::failpoint::failpoint!("vcpu:resume_reply", crate::VmmError::VcpuMessage);
+        if responses
             .iter()
             .any(|response| !matches!(response, Ok(crate::VcpuResponse::Resumed)))
         {
@@ -480,14 +485,20 @@ impl KvmVm {
         if handles.len() != states.len() || reinit.len() != states.len() {
             return Err(crate::VmmError::VcpuMessage);
         }
+        crate::utils::failpoint::failpoint!("vcpu:reset_send", crate::VmmError::VcpuMessage);
         for ((handle, state), reinit) in handles.iter_mut().zip(states).zip(reinit) {
             handle
                 .send_event(crate::VcpuEvent::ResetState(state.clone(), *reinit))
                 .map_err(|_| crate::VmmError::VcpuMessage)?;
         }
         // Report the first failure, after every vCPU's reply has been read.
+        let responses = self.collect_responses(&mut handles);
+        crate::utils::failpoint::failpoint!(
+            "vcpu:reset_reply",
+            crate::VmmError::VcpuReset("injected failure".into())
+        );
         let mut result = Ok(());
-        for response in self.collect_responses(&mut handles) {
+        for response in responses {
             match response {
                 Ok(crate::VcpuResponse::StateReset) => (),
                 other if result.is_ok() => {
@@ -505,6 +516,10 @@ impl KvmVm {
     ) -> Result<Vec<crate::vstate::vcpu::VcpuState>, crate::persist::MicrovmStateError> {
         use crate::persist::MicrovmStateError;
 
+        crate::utils::failpoint::failpoint!(
+            "vcpu:save_state",
+            MicrovmStateError::UnexpectedVcpuResponse
+        );
         let mut handles = self.vcpus_handles();
         for handle in handles.iter_mut() {
             handle
@@ -773,6 +788,10 @@ impl KvmVm {
         let guest_memory = self.guest_memory();
         let mut dirty_bitmap = guest_memory.take_dirty();
         let merged = guest_memory.merge_slot_kvm_dirty_logs(&mut dirty_bitmap, |mem_slot| {
+            crate::utils::failpoint::failpoint!(
+                "vm:get_dirty_log",
+                VmError::GetDirtyLog(errno::Error::new(libc::EIO))
+            );
             self.get_log(mem_slot.slot, mem_slot.slice.len())
                 .map_err(VmError::GetDirtyLog)
         });
@@ -796,6 +815,10 @@ impl KvmVm {
     /// Read slot `slot`'s KVM dirty log without clearing it. With manual
     /// protection on, the pages whose bit stays set stay writable.
     pub fn peek_dirty_log(&self, slot: u32, len: usize) -> Result<Vec<u64>, VmError> {
+        crate::utils::failpoint::failpoint!(
+            "vm:peek_dirty_log",
+            VmError::GetDirtyLog(errno::Error::new(libc::EIO))
+        );
         self.fd()
             .get_dirty_log(slot, len)
             .map_err(VmError::GetDirtyLog)
@@ -806,6 +829,10 @@ impl KvmVm {
         if self.common.manual_dirty_log.load(Ordering::Acquire) {
             return Ok(());
         }
+        crate::utils::failpoint::failpoint!(
+            "vm:manual_dirty_log",
+            VmError::ManualDirtyLog(errno::Error::new(libc::EIO))
+        );
         let cap_id = kvm_bindings::KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2;
         if self.fd().check_extension_raw(u64::from(cap_id)) == 0 {
             return Err(VmError::ManualDirtyLog(errno::Error::new(libc::ENOTSUP)));

@@ -153,13 +153,25 @@ impl SyncFileEngine {
     /// now.
     pub fn start_overlay(&mut self, size: u64, dir: &Path) -> Result<(), SyncIoError> {
         if let Some(overlay) = self.overlay.as_mut() {
+            crate::utils::failpoint::failpoint!(
+                "overlay:restart_copy",
+                SyncIoError::Overlay(std::io::Error::from_raw_os_error(libc::EIO))
+            );
             overlay
                 .copy_dirty_to(&self.file)
                 .map_err(SyncIoError::Overlay)?;
+            crate::utils::failpoint::failpoint!(
+                "overlay:restart_sync",
+                SyncIoError::SyncAll(std::io::Error::from_raw_os_error(libc::EIO))
+            );
             self.file.sync_data().map_err(SyncIoError::SyncAll)?;
             overlay.clear();
             return Ok(());
         }
+        crate::utils::failpoint::failpoint!(
+            "overlay:create",
+            SyncIoError::Overlay(std::io::Error::from_raw_os_error(libc::EIO))
+        );
         self.overlay = Some(Overlay::create(dir, size).map_err(SyncIoError::Overlay)?);
         Ok(())
     }
@@ -169,9 +181,17 @@ impl SyncFileEngine {
     /// one. On an error the overlay stays.
     pub fn end_overlay(&mut self) -> Result<(), SyncIoError> {
         if let Some(overlay) = self.overlay.as_ref() {
+            crate::utils::failpoint::failpoint!(
+                "overlay:end_copy",
+                SyncIoError::Overlay(std::io::Error::from_raw_os_error(libc::EIO))
+            );
             overlay
                 .copy_dirty_to(&self.file)
                 .map_err(SyncIoError::Overlay)?;
+            crate::utils::failpoint::failpoint!(
+                "overlay:end_sync",
+                SyncIoError::SyncAll(std::io::Error::from_raw_os_error(libc::EIO))
+            );
             self.file.sync_data().map_err(SyncIoError::SyncAll)?;
             self.overlay = None;
         }

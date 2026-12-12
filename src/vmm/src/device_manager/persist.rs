@@ -817,6 +817,10 @@ impl MMIOVirtioDevices {
         let mut dropped = 0;
         let mut closed = 0;
         self.for_each_virtio_mmio_device(|dtype, devid, device| {
+            crate::utils::failpoint::failpoint!(
+                "reset:device",
+                format!("{devid}: injected failure")
+            );
             let mut transport = device.inner.lock().expect("Poisoned lock");
             let transport_state = {
                 let device_arc = transport.device();
