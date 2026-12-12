@@ -437,7 +437,7 @@ impl Net {
 
     /// Returns the minimum size of buffer we expect the guest to provide us depending on the
     /// features we have negotiated with it
-    fn minimum_rx_buffer_size(&self) -> u32 {
+    pub(crate) fn minimum_rx_buffer_size(&self) -> u32 {
         if !self.has_feature(VIRTIO_NET_F_MRG_RXBUF as u64) {
             if self.has_feature(VIRTIO_NET_F_GUEST_TSO4 as u64)
                 || self.has_feature(VIRTIO_NET_F_GUEST_TSO6 as u64)

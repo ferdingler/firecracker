@@ -159,6 +159,8 @@ host.
   compile until someone decides whether the reset restores, recomputes, clears
   or keeps it, and says why in a comment. Queues are replaced whole
   (`Queue::restore`, `Queue::reset`), so no queue field can be left behind.
+- Unit: `test_reset_recomputes_rx_buffer_size_from_acked_features` (the net
+  device's RX buffer size follows the acked features the mark had).
 - Kani: `verify_reset_slot`, `verify_reset_slot_hot`, `verify_put_back`,
   `verify_run`, `verify_capture_slot`, `verify_refetch`, `verify_keep_copy`,
   `verify_force_tlb_flush`.

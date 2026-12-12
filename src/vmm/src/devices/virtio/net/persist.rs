@@ -233,7 +233,16 @@ impl Net {
             .restore_in_place(&state.rx_rate_limiter_state)
             .and_then(|()| tx_rate_limiter.restore_in_place(&state.tx_rate_limiter_state))
             .map_err(|_| crate::devices::virtio::persist::PersistError::InvalidInput)?;
-        Ok(tap.drain())
+        let dropped = tap.drain();
+        // Derived from the acked features at activation (`activate`): the
+        // guest may have negotiated others since the mark.
+        if activated {
+            self.rx_buffer.min_buffer_size = self.minimum_rx_buffer_size();
+            self.tap
+                .set_offload(Net::build_tap_offload_features(self.acked_features))
+                .map_err(|_| crate::devices::virtio::persist::PersistError::InvalidInput)?;
+        }
+        Ok(dropped)
     }
 }
 
@@ -345,6 +354,48 @@ mod tests {
             1000,
             "rx limiter keeps the discarded timeline's spent tokens"
         );
+    }
+
+    /// The minimum RX buffer size follows the acked features, and the guest may
+    /// have negotiated others since the mark: reset must recompute it.
+    #[test]
+    fn test_reset_recomputes_rx_buffer_size_from_acked_features() {
+        use crate::devices::virtio::device::{ActiveState, DeviceState};
+        use crate::devices::virtio::generated::virtio_net::VIRTIO_NET_F_MRG_RXBUF;
+        use crate::devices::virtio::net::test_utils::default_guest_mac;
+        use crate::devices::virtio::test_utils::default_interrupt;
+
+        let mem = default_mem();
+        let mut net = Net::new_with_tap(
+            "feat-reset".to_string(),
+            crate::devices::virtio::net::tap::Tap::for_test_without_tun(),
+            Some(default_guest_mac()),
+            RateLimiter::default(),
+            RateLimiter::default(),
+            None,
+        )
+        .unwrap();
+        net.device_state = DeviceState::Activated(ActiveState {
+            mem: mem.clone(),
+            interrupt: default_interrupt(),
+        });
+        // Mark: MRG_RXBUF acked, so any buffer at least a header is enough.
+        net.acked_features = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        net.rx_buffer.min_buffer_size = net.minimum_rx_buffer_size();
+        let marked = net.rx_buffer.min_buffer_size;
+        let state = net.save();
+
+        // After the mark the guest renegotiates without it (a driver reload).
+        net.acked_features = 0;
+        net.rx_buffer.min_buffer_size = net.minimum_rx_buffer_size();
+        assert_ne!(net.rx_buffer.min_buffer_size, marked);
+
+        // The tap here is /dev/null, so setting its offloads fails after the
+        // part under test.
+        let _ = net.reset_to_state(&state, &mem);
+
+        assert_eq!(net.acked_features, state.virtio_state.acked_features);
+        assert_eq!(net.rx_buffer.min_buffer_size, marked);
     }
 
     #[test]
