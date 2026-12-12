@@ -143,6 +143,10 @@ impl Net {
         if state.config_space.guest_mac != self.guest_mac {
             return Err(crate::devices::virtio::persist::PersistError::InvalidInput);
         }
+        // The MMDS stack is rebuilt around the data store the device holds.
+        if state.mmds_ns.is_some() && self.mmds_ns.is_none() {
+            return Err(crate::devices::virtio::persist::PersistError::InvalidInput);
+        }
         state.virtio_state.check_reset_queues(
             VirtioDeviceType::Net,
             self.is_activated(),
@@ -152,7 +156,8 @@ impl Net {
 
     /// Put this live device back to `state` in place, for an in-place reset
     /// (`crate::reset`). RX buffers already taken from the guest are given
-    /// back (the queue rewinds past them), and every frame waiting in the
+    /// back (the queue rewinds past them), the MMDS network stack and both rate
+    /// limiters go back to the mark, and every frame waiting in the
     /// backend is dropped: it was sent to a guest timeline that the reset
     /// discards. Returns how many frames were dropped.
     pub fn reset_to_state(
@@ -180,6 +185,24 @@ impl Net {
             mem,
         )?;
         self.acked_features = state.virtio_state.acked_features;
+        // The MMDS TCP connections and pending replies belong to the discarded
+        // timeline: rebuild the stack as at the mark, keeping the data store.
+        self.mmds_ns = match (&state.mmds_ns, self.mmds_ns.take()) {
+            (Some(saved), Some(current)) => Some(
+                MmdsNetworkStack::restore(current.mmds, saved)
+                    .expect("MmdsNetworkStack::restore always returns Ok"),
+            ),
+            _ => None,
+        };
+        // Token buckets go back to the mark, as for the block device. Only
+        // timerfd handling can fail here, which has no better error.
+        self.rx_rate_limiter
+            .restore_in_place(&state.rx_rate_limiter_state)
+            .and_then(|()| {
+                self.tx_rate_limiter
+                    .restore_in_place(&state.tx_rate_limiter_state)
+            })
+            .map_err(|_| crate::devices::virtio::persist::PersistError::InvalidInput)?;
         Ok(self.tap.drain())
     }
 }
@@ -250,6 +273,50 @@ mod tests {
         }
     }
 
+    /// `Net::reset_to_state` must put the
+    /// rx/tx rate limiters back to the mark (R6), as the block device does.
+    #[test]
+    fn test_reset_restores_rate_limiters() {
+        use crate::devices::virtio::net::test_utils::default_guest_mac;
+        use crate::rate_limiter::TokenType;
+
+        let mem = default_mem();
+        let mut net = Net::new_with_tap(
+            "g4".to_string(),
+            crate::devices::virtio::net::tap::Tap::for_test_without_tun(),
+            Some(default_guest_mac()),
+            RateLimiter::new(1000, 0, 100_000, 10, 0, 100_000),
+            RateLimiter::new(1000, 0, 100_000, 10, 0, 100_000),
+            None,
+        )
+        .unwrap();
+        let tx_budget = |n: &Net| n.tx_rate_limiter.bandwidth().unwrap().budget();
+        let rx_budget = |n: &Net| n.rx_rate_limiter.bandwidth().unwrap().budget();
+
+        // Mark: full buckets.
+        let state = net.save();
+        assert_eq!(tx_budget(&net), 1000);
+
+        // After the mark the guest transmits / receives (what the tx and rx paths do).
+        assert!(net.tx_rate_limiter.consume(1, TokenType::Ops));
+        assert!(net.tx_rate_limiter.consume(900, TokenType::Bytes));
+        assert!(net.rx_rate_limiter.consume(900, TokenType::Bytes));
+        assert!(tx_budget(&net) < 1000);
+
+        net.reset_to_state(&state, &mem).unwrap();
+
+        assert_eq!(
+            tx_budget(&net),
+            1000,
+            "tx limiter keeps the discarded timeline's spent tokens"
+        );
+        assert_eq!(
+            rx_budget(&net),
+            1000,
+            "rx limiter keeps the discarded timeline's spent tokens"
+        );
+    }
+
     #[test]
     fn test_persistence() {
         let mmds = Some(Arc::new(Mutex::new(Mmds::default())));
@@ -264,5 +331,92 @@ mod tests {
         // Check what happens if MMIOVirtioDevices::restore does not give us the reference to the
         // MMDS data store. This will return an error.
         validate_save_and_restore(default_net(), None);
+    }
+
+    /// An MMDS TCP connection the guest opened after the mark must not survive a
+    /// reset to the mark: the guest is back at a point where it never sent the SYN.
+    #[test]
+    fn test_reset_drops_mmds_connection_opened_after_mark() {
+        use std::net::Ipv4Addr;
+
+        use crate::dumbo::pdu::ethernet::{ETHERTYPE_IPV4, EthernetFrame};
+        use crate::dumbo::pdu::ipv4::{IPv4Packet, PROTOCOL_TCP};
+        use crate::dumbo::pdu::tcp::{Flags, TcpSegment};
+
+        let mem = default_mem();
+        let mut net = Net::new_with_tap(
+            "mmds-reset".to_string(),
+            crate::devices::virtio::net::tap::Tap::for_test_without_tun(),
+            Some(crate::devices::virtio::net::test_utils::default_guest_mac()),
+            RateLimiter::default(),
+            RateLimiter::default(),
+            None,
+        )
+        .unwrap();
+        net.configure_mmds_network_stack(
+            MmdsNetworkStack::default_ipv4_addr(),
+            Arc::new(Mutex::new(Mmds::default())),
+        );
+        let mark = net.save();
+
+        // After the mark the guest opens a connection to the MMDS address.
+        let guest = Ipv4Addr::new(10, 0, 0, 2);
+        let ns = net.mmds_ns.as_mut().unwrap();
+        let mmds_addr = ns.ipv4_addr();
+        let mut buf = [0u8; 2000];
+        let len = {
+            let mut eth = EthernetFrame::write_incomplete(
+                &mut buf[..],
+                ns.mac_addr,
+                MacAddr::from_bytes_unchecked(&[0x11, 0x11, 0x11, 0x22, 0x22, 0x22]),
+                ETHERTYPE_IPV4,
+            )
+            .unwrap();
+            let plen = {
+                let mut ip = IPv4Packet::write_header(
+                    eth.inner_mut().payload_mut(),
+                    PROTOCOL_TCP,
+                    guest,
+                    mmds_addr,
+                )
+                .unwrap();
+                let slen = TcpSegment::write_incomplete_segment::<[u8]>(
+                    ip.inner_mut().payload_mut(),
+                    123,
+                    0,
+                    Flags::SYN,
+                    10000,
+                    None,
+                    0,
+                    None,
+                )
+                .unwrap()
+                .finalize(1235, 80, Some((guest, mmds_addr)))
+                .len();
+                ip.with_payload_len_unchecked(slen, true).len()
+            };
+            eth.with_payload_len_unchecked(plen).len()
+        };
+        assert!(ns.detour_frame(&buf[..len]));
+        // The SYN-ACK for it is waiting to be sent to the guest.
+        assert_ne!(
+            ns.tcp_handler.next_segment_status(),
+            crate::dumbo::tcp::NextSegmentStatus::Nothing
+        );
+
+        net.reset_to_state(&mark, &mem).unwrap();
+
+        // At the mark the MMDS had no connection and nothing to send.
+        let ns = net.mmds_ns.as_mut().unwrap();
+        let mut out = [0u8; 2000];
+        let leaked = ns.write_next_frame(&mut out);
+        assert!(
+            leaked.is_none(),
+            "after reset the MMDS still emits a frame ({leaked:?}) for a connection opened after the mark"
+        );
+        assert_eq!(
+            ns.tcp_handler.next_segment_status(),
+            crate::dumbo::tcp::NextSegmentStatus::Nothing
+        );
     }
 }

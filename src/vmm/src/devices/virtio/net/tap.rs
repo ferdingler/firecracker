@@ -154,6 +154,15 @@ impl Tap {
         })
     }
 
+    /// Test only: a Tap backed by /dev/null, for hosts without /dev/net/tun.
+    #[cfg(test)]
+    pub(crate) fn for_test_without_tun() -> Tap {
+        Tap {
+            tap_file: File::open("/dev/null").unwrap(),
+            if_name: [0u8; IFACE_NAME_MAX_LEN],
+        }
+    }
+
     /// Retrieve the interface's name as a str.
     pub fn if_name_as_str(&self) -> &str {
         let len = self

@@ -64,7 +64,8 @@ curl --unix-socket /tmp/firecracker.socket -X PUT \
   backing file again (see [drives](#drives)). No drive data is copied.
 - Puts each virtio device's queues, negotiated features and MMIO transport
   registers back. Frames waiting on a network device's tap are dropped (at most
-  4,096 per reset).
+  4,096 per reset). A network device's MMDS network stack (its TCP connections)
+  and its rx and tx rate limiters go back to the mark too.
 - Closes every vsock connection, and every host socket still waiting for its
   `CONNECT` to be answered; the host end sees the socket close
   (`closed_vsock_connections` in the response counts them). The guest's side of
