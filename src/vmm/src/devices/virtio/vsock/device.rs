@@ -81,6 +81,10 @@ pub struct Vsock<B> {
 
     /// Gates RX delivery while a TRANSPORT_RESET is awaiting guest ack.
     pub(crate) pending_event_ack: bool,
+    /// An in-place reset closed the connections but found no free event
+    /// queue buffer to tell the guest in. The event is sent when the guest
+    /// posts one (`handle_evq_event`). Not persisted: a reset arms it.
+    pub(crate) transport_reset_deferred: bool,
     pub(crate) metrics: Arc<VsockDeviceMetrics>,
 }
 
@@ -114,6 +118,7 @@ where
             rx_packet: VsockPacketRx::new()?,
             tx_packet: VsockPacketTx::default(),
             pending_event_ack: false,
+            transport_reset_deferred: false,
             metrics,
         })
     }
@@ -429,6 +434,7 @@ where
         self.rx_packet.clear();
         self.tx_packet.clear();
         self.pending_event_ack = false;
+        self.transport_reset_deferred = false;
         true
     }
 
@@ -730,6 +736,52 @@ mod tests {
 
         assert!(ctx.device.pending_event_ack);
         assert_eq!(ctx.guest_evvq.used.idx.get(), 1);
+    }
+
+    /// A mark taken with no free evq buffer publishes no TRANSPORT_RESET,
+    /// yet a reset to it closes every backend connection. The guest must be
+    /// told: when it next posts an evq buffer.
+    #[test]
+    fn test_reset_without_evq_buffer_tells_guest_when_it_posts_one() {
+        use crate::snapshot::Persist;
+
+        let test_ctx = TestContext::new();
+        let mut ctx = test_ctx.create_event_handler_context();
+        ctx.mock_activate(test_ctx.mem.clone(), test_ctx.interrupt.clone());
+        publish_evq_descriptor(&mut ctx);
+
+        // First mark: one evq buffer is free, the event is published.
+        ctx.device.prepare_save();
+        assert!(ctx.device.save().pending_event_ack);
+        assert_eq!(ctx.guest_evvq.used.idx.get(), 1);
+
+        // The guest acks (an evq kick); no free buffer is left.
+        ctx.device.queue_events[EVQ_INDEX].write(1).unwrap();
+        ctx.device.handle_evq_event(EventSet::IN);
+        assert!(!ctx.device.pending_event_ack);
+
+        // A second mark finds the evq empty and publishes nothing.
+        ctx.device.prepare_save();
+        let second = ctx.device.save();
+        assert!(!second.pending_event_ack);
+        assert_eq!(ctx.guest_evvq.used.idx.get(), 1);
+
+        // Reset to it: the connections are closed and the event is owed.
+        let mem = test_ctx.mem.clone();
+        ctx.device.reset_to_state(&second, &mem).unwrap();
+        assert!(ctx.device.transport_reset_deferred);
+        assert!(!ctx.device.pending_event_ack);
+
+        // The guest posts a buffer and kicks the evq: the event is sent, and
+        // gates RX until it is acked in turn.
+        ctx.guest_evvq.dtable[0].set(EVQ_PAYLOAD_GUEST_ADDR, 4, VIRTQ_DESC_F_WRITE, 0);
+        ctx.guest_evvq.avail.ring[0].set(0);
+        ctx.guest_evvq.avail.idx.set(2);
+        ctx.device.queue_events[EVQ_INDEX].write(1).unwrap();
+        ctx.device.handle_evq_event(EventSet::IN);
+        assert!(!ctx.device.transport_reset_deferred);
+        assert!(ctx.device.pending_event_ack);
+        assert_eq!(ctx.guest_evvq.used.idx.get(), 2);
     }
 
     #[test]

@@ -107,6 +107,16 @@ where
         // Guest's evq kick = TRANSPORT_RESET ack. Clear the gate and drain any RX the
         // backend buffered while it was up. Assumes TRANSPORT_RESET is the only evq event
         // we publish; new event types would need to disambiguate before clearing.
+        if self.transport_reset_deferred {
+            // Not an ack: the guest posted the buffer a reset found missing.
+            // Tell it its connections are gone; RX stays gated until it acks.
+            if let Err(err) = self.send_transport_reset_event() {
+                error!("vsock: deferred transport reset failed: {:?}", err);
+            }
+            // Published (even if only the interrupt failed) once it gates RX.
+            self.transport_reset_deferred = !self.pending_event_ack;
+            return used_queues;
+        }
         self.pending_event_ack = false;
         if self.backend.has_pending_rx() {
             match self.process_rx() {

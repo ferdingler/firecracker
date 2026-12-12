@@ -177,7 +177,21 @@ where
         self.pending_event_ack = state.pending_event_ack;
         self.rx_packet.clear();
         self.tx_packet.clear();
-        Ok(self.backend.drop_connections())
+        let closed = self.backend.drop_connections();
+        // A mark that published no event (the event queue had no free
+        // buffer) leaves the guest believing its connections are open: tell
+        // it now, or when it posts a buffer.
+        self.transport_reset_deferred = false;
+        if activated
+            && !state.pending_event_ack
+            && let Err(err) = self.send_transport_reset_event()
+        {
+            // Only a missing buffer defers it: otherwise the event is
+            // published (and gates RX) and only the interrupt failed.
+            self.transport_reset_deferred = !self.pending_event_ack;
+            crate::logger::debug!("vsock: transport reset after reset: {err:?}");
+        }
+        Ok(closed)
     }
 }
 
