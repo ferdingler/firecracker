@@ -163,9 +163,35 @@ where
             return Err(crate::devices::virtio::persist::PersistError::InvalidInput);
         }
         let activated = self.is_activated();
-        let (queues, events) = (&mut self.queues, &self.queue_events);
+        // Every field is named, so a new `Vsock` field fails to compile here
+        // until it is decided what the reset does with it.
+        let Vsock {
+            // Config, not state: fixed when the device was created.
+            cid: _,
+            dmb_size_mib: _,
+            avail_features: _,
+            // Restored from the mark.
+            queues,
+            acked_features,
+            pending_event_ack,
+            // Kept: the eventfds stay registered with the event manager.
+            // The queue kicks are drained by `reset_queues`.
+            queue_events,
+            activate_evt: _,
+            // Kept: the device stays activated, with the same memory and
+            // interrupt.
+            device_state: _,
+            // Cleared: the backend closes every connection.
+            backend,
+            rx_packet,
+            tx_packet,
+            // Cleared here, armed below if the event cannot be published.
+            transport_reset_deferred,
+            // Kept: metrics are cumulative.
+            metrics: _,
+        } = self;
         let mut queues: Vec<&mut _> = queues.iter_mut().collect();
-        let events: Vec<&_> = events.iter().collect();
+        let events: Vec<&_> = queue_events.iter().collect();
         state.virtio_state.reset_queues(
             VirtioDeviceType::Vsock,
             activated,
@@ -173,15 +199,15 @@ where
             &events,
             mem,
         )?;
-        self.acked_features = state.virtio_state.acked_features;
-        self.pending_event_ack = state.pending_event_ack;
-        self.rx_packet.clear();
-        self.tx_packet.clear();
-        let closed = self.backend.drop_connections();
+        *acked_features = state.virtio_state.acked_features;
+        *pending_event_ack = state.pending_event_ack;
+        rx_packet.clear();
+        tx_packet.clear();
+        let closed = backend.drop_connections();
         // A mark that published no event (the event queue had no free
         // buffer) leaves the guest believing its connections are open: tell
         // it now, or when it posts a buffer.
-        self.transport_reset_deferred = false;
+        *transport_reset_deferred = false;
         if activated
             && !state.pending_event_ack
             && let Err(err) = self.send_transport_reset_event()

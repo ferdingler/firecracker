@@ -11,7 +11,7 @@ use vmm_sys_util::eventfd::EventFd;
 
 use super::device::{BlockResources, BlockRuntimeState, DiskProperties};
 use super::io::{DiskImageFormat, FileEngine};
-use super::worker::WorkerHandle;
+use super::worker::{BlockWorker, WorkerHandle};
 use super::*;
 use crate::devices::virtio::block::persist::BlockConstructorArgs;
 use crate::devices::virtio::block::virtio::device::{
@@ -277,37 +277,79 @@ impl VirtioBlock {
         if state.disk_path != self.config.path_on_host {
             return Err(VirtioBlockError::Persist(PersistError::InvalidInput));
         }
-        self.acked_features = state.virtio_state.acked_features;
-        let worker = self
-            .inline_worker()
-            .ok_or(VirtioBlockError::Persist(PersistError::InvalidInput))?;
-        let resources = &mut worker.resources;
+        // Every field is named, so a new field fails to compile here until
+        // it is decided what the reset does with it.
+        let VirtioBlock {
+            // Restored from the mark.
+            acked_features,
+            config,
+            rate_limiter,
+            // Restored below, through `state`.
+            state: runtime,
+            // Config, not state: fixed when the device was created.
+            avail_features: _,
+            config_space: _,
+            dmb_size_mib: _,
+            // Kept: stays registered with the event manager.
+            activate_evt: _,
+            // Kept: metrics are cumulative.
+            metrics: _,
+        } = self;
+        *acked_features = state.virtio_state.acked_features;
+        let BlockRuntimeState::Inline(worker) = runtime else {
+            return Err(VirtioBlockError::Persist(PersistError::InvalidInput));
+        };
+        let BlockWorker {
+            resources,
+            // Recomputed from the acked features, as at activation.
+            discard_supported,
+            // Kept: the device's limiter, restored below (its blocked flag
+            // is cleared with it).
+            rate_limiter: _,
+            is_blocked: _,
+            // Kept: the device stays activated, with the same memory and
+            // interrupt.
+            active_state: _,
+            // Kept: metrics are cumulative.
+            metrics: _,
+        } = worker;
+        let BlockResources {
+            // Restored from the mark; the kick eventfd is drained.
+            queue,
+            queue_evt,
+            // Cleared: nothing is waiting on the rate limiter.
+            is_io_engine_throttled,
+            // Kept: config. The disk's overlay is reset by the caller
+            // (`reset_overlay`); its size and id are config.
+            queue_idx: _,
+            disk: _,
+        } = resources;
         state
             .virtio_state
             .reset_queues(
                 VirtioDeviceType::Block,
                 true,
-                &mut [&mut resources.queue],
-                &[&resources.queue_evt],
+                &mut [queue],
+                &[&*queue_evt],
                 mem,
             )
             .map_err(VirtioBlockError::Persist)?;
-        resources.is_io_engine_throttled = false;
+        *is_io_engine_throttled = false;
         crate::utils::failpoint::failpoint!(
             "reset:block_limiter",
             VirtioBlockError::Persist(PersistError::InvalidInput)
         );
         // Derived from the acked features at activation (`activate`).
-        worker.discard_supported =
+        *discard_supported =
             state.virtio_state.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0;
-        let mut rate_limiter = self.lock_rate_limiter();
+        let mut rate_limiter = rate_limiter
+            .lock()
+            .expect("Poisoned block rate limiter lock");
         rate_limiter
             .restore_in_place(&state.rate_limiter_state)
             .map_err(VirtioBlockError::RateLimiter)?;
         // What PATCH /drives and later saves report follows the limiter.
-        let config = RateLimiterConfig::from(&*rate_limiter).into_option();
-        drop(rate_limiter);
-        self.config.rate_limiter = config;
+        config.rate_limiter = RateLimiterConfig::from(&*rate_limiter).into_option();
         Ok(())
     }
 }

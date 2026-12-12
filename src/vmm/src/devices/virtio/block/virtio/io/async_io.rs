@@ -314,7 +314,17 @@ impl AsyncFileEngine {
 
     /// Drop the overlay's writes (an in-place reset). Returns their bytes.
     pub fn reset_overlay(&mut self) -> Option<u64> {
-        self.overlay.as_mut().map(Overlay::clear)
+        let AsyncFileEngine {
+            // Kept: the backing file is not written while marked.
+            file: _,
+            // Kept: operations in flight were drained by `drain_for_reset`,
+            // and the overlay fd stays registered with the ring.
+            ring: _,
+            // Kept: `drain_for_reset` read it.
+            completion_evt: _,
+            overlay,
+        } = self;
+        overlay.as_mut().map(Overlay::clear)
     }
 
     /// Operations submitted and not yet taken off the ring.

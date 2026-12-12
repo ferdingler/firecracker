@@ -100,11 +100,23 @@ impl RateLimiter {
     /// event is pending.
     pub fn restore_in_place(&mut self, state: &RateLimiterState) -> Result<(), io::Error> {
         let restored = <Self as Persist>::restore((), state)?;
-        self.ops = restored.ops;
-        self.bandwidth = restored.bandwidth;
-        self.timer_fd.arm(Duration::ZERO, None);
-        self.timer_fd.read();
-        self.timer_active.store(false, Ordering::Relaxed);
+        // Every field is named, so a new `RateLimiter` field fails to compile
+        // here until it is decided what the restore does with it.
+        let RateLimiter {
+            // Restored from the mark (the buckets are replaced whole).
+            ops,
+            bandwidth,
+            // Kept, disarmed and drained: an event manager has the fd
+            // registered.
+            timer_fd,
+            // Cleared: the timer is disarmed.
+            timer_active,
+        } = self;
+        *ops = restored.ops;
+        *bandwidth = restored.bandwidth;
+        timer_fd.arm(Duration::ZERO, None);
+        timer_fd.read();
+        timer_active.store(false, Ordering::Relaxed);
         Ok(())
     }
 }

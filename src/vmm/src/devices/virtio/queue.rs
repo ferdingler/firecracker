@@ -290,6 +290,7 @@ impl Queue {
 
     /// Resets both configuration and runtime state while preserving the maximum size.
     pub fn reset(&mut self) {
+        // Replaced whole, so no field of `Queue` can be left behind.
         *self = Self::new(self.config.max_size);
     }
 

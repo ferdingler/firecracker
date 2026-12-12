@@ -51,7 +51,7 @@ const MMIO_VERSION: u32 = 2;
 /// and inner virtio device.
 #[derive(Debug, Clone)]
 pub struct MmioTransport {
-    device: Arc<Mutex<dyn VirtioDevice>>,
+    pub(crate) device: Arc<Mutex<dyn VirtioDevice>>,
     // The register where feature bits are stored.
     pub(crate) features_select: u32,
     // The register where features page is selected.
@@ -59,7 +59,7 @@ pub struct MmioTransport {
     pub(crate) queue_select: u32,
     pub(crate) device_status: u32,
     pub(crate) config_generation: u32,
-    mem: GuestMemoryMmap,
+    pub(crate) mem: GuestMemoryMmap,
     pub(crate) interrupt: Arc<IrqTrigger>,
     pub is_vhost_user: bool,
 }

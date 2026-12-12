@@ -227,12 +227,27 @@ impl Overlay {
     /// Returns how many bytes were in the overlay.
     pub fn clear(&mut self) -> u64 {
         let bytes = self.dirty_runs().iter().map(|(_, len)| len).sum();
+        // Every field is named, so a new `Overlay` field fails to compile
+        // here until it is decided what clearing does with it.
+        let Overlay {
+            // Kept: the overlay file stays as long as the drive; its stale
+            // bytes are unreachable once the dirty bits are clear.
+            file: _,
+            size: _,
+            // Cleared.
+            dirty,
+            touched,
+            deferred,
+            // Kept: held by writes still in flight, which the reset has
+            // waited for (`drain_for_reset`) before it clears the overlay.
+            pending: _,
+        } = self;
         // Not `drain`, whose tail-moving drop is too large for Kani.
-        for &w in &self.touched {
-            self.dirty[w] = 0;
+        for &w in &*touched {
+            dirty[w] = 0;
         }
-        self.touched.clear();
-        self.deferred.clear();
+        touched.clear();
+        deferred.clear();
         bytes
     }
 

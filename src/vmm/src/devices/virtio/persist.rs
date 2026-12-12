@@ -239,6 +239,8 @@ impl VirtioDeviceState {
             is_activated: self.activated,
         };
         let uses_notif_suppression = (self.acked_features & (1u64 << VIRTIO_RING_F_EVENT_IDX)) != 0;
+        // Each queue is replaced whole by the one `restore` builds, so every
+        // `Queue` field comes from the mark (or is rebuilt) by construction.
         for (queue, state) in queues.iter_mut().zip(&self.queues) {
             // The caller committed the old queue's dirty pages; this one
             // has none left to report.
@@ -260,14 +262,34 @@ impl MmioTransport {
     /// Put the transport registers and interrupt status back to `state`, in
     /// place (see [`VirtioDeviceState::reset_queues`]).
     pub fn reset_to_state(&mut self, state: &MmioTransportState) {
-        self.features_select = state.features_select;
-        self.acked_features_select = state.acked_features_select;
-        self.queue_select = state.queue_select;
-        self.device_status = state.device_status;
-        self.config_generation = state.config_generation;
-        self.interrupt
-            .irq_status
-            .store(state.interrupt_status, Ordering::SeqCst);
+        // Every field is named, so a new `MmioTransport` field fails to
+        // compile here until it is decided what the reset does with it.
+        let MmioTransport {
+            // Restored from the mark.
+            features_select,
+            acked_features_select,
+            queue_select,
+            device_status,
+            config_generation,
+            interrupt,
+            // Kept: the device object outlives the reset (its own
+            // `reset_to_state` puts it back), and guest memory is the same.
+            device: _,
+            mem: _,
+            // Config, not state.
+            is_vhost_user: _,
+        } = self;
+        *features_select = state.features_select;
+        *acked_features_select = state.acked_features_select;
+        *queue_select = state.queue_select;
+        *device_status = state.device_status;
+        *config_generation = state.config_generation;
+        let IrqTrigger {
+            irq_status,
+            // Kept: the eventfd stays registered with KVM as an irqfd.
+            irq_evt: _,
+        } = &**interrupt;
+        irq_status.store(state.interrupt_status, Ordering::SeqCst);
     }
 }
 

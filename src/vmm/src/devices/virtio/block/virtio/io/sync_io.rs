@@ -200,7 +200,12 @@ impl SyncFileEngine {
 
     /// Drop the overlay's writes (an in-place reset). Returns their bytes.
     pub fn reset_overlay(&mut self) -> Option<u64> {
-        self.overlay.as_mut().map(Overlay::clear)
+        let SyncFileEngine {
+            // Kept: the backing file is not written while marked.
+            file: _,
+            overlay,
+        } = self;
+        overlay.as_mut().map(Overlay::clear)
     }
 
     pub fn read(

@@ -151,6 +151,14 @@ host.
 - Integration: `test_reset_restores_all_memory` (all of guest memory, under
   ASan).
 - Pytest: `test_reset_restores_guest_state` (tmpfs, drive, clock).
+- Compile-time: the device reset functions destructure `self` and the inner
+  state structs exhaustively, with no `..` (`VirtioBlock`, `BlockWorker` and
+  `BlockResources` in `reset_to_state`; `Net`, `Vsock`, `MmioTransport` and
+  `RateLimiter::restore_in_place`; `VsockMuxer::drop_connections`; `Overlay::clear`
+  and the engines' `reset_overlay`). A field added to any of them fails to
+  compile until someone decides whether the reset restores, recomputes, clears
+  or keeps it, and says why in a comment. Queues are replaced whole
+  (`Queue::restore`, `Queue::reset`), so no queue field can be left behind.
 - Kani: `verify_reset_slot`, `verify_reset_slot_hot`, `verify_put_back`,
   `verify_run`, `verify_capture_slot`, `verify_refetch`, `verify_keep_copy`,
   `verify_force_tlb_flush`.
@@ -179,6 +187,8 @@ host.
   resets with a read in flight.
 - Pytest: `test_reset_does_not_hang_guest`.
 - Unit: the GIC clear regression test.
+- Compile-time: the exhaustive destructuring of the reset functions (see R1)
+  makes each device field's fate (restored, cleared, kept) explicit.
 - **Gaps**: dropped network frames are covered by unit tests only, which need
   root for a tap device.
 

@@ -218,9 +218,9 @@ pub struct Net {
     pub(crate) rx_rate_limiter: RateLimiter,
     pub(crate) tx_rate_limiter: RateLimiter,
 
-    rx_frame_buf: [u8; MAX_BUFFER_SIZE],
+    pub(crate) rx_frame_buf: [u8; MAX_BUFFER_SIZE],
 
-    tx_frame_headers: [u8; frame_hdr_len()],
+    pub(crate) tx_frame_headers: [u8; frame_hdr_len()],
 
     pub(crate) config_space: ConfigSpace,
     pub(crate) guest_mac: Option<MacAddr>,
@@ -233,7 +233,7 @@ pub struct Net {
     pub mmds_ns: Option<MmdsNetworkStack>,
     pub(crate) metrics: Arc<NetDeviceMetrics>,
 
-    tx_buffer: IoVecBuffer,
+    pub(crate) tx_buffer: IoVecBuffer,
     pub(crate) rx_buffer: RxBuffers,
 }
 

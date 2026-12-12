@@ -355,8 +355,38 @@ impl VsockBackend for VsockMuxer {
         for fd in waiting {
             self.remove_listener(fd);
         }
-        self.rxq = MuxerRxQ::new();
-        self.killq = MuxerKillQ::new();
+        // Every field is named, so a new `VsockMuxer` field fails to compile
+        // here until it is decided what dropping connections does with it.
+        let VsockMuxer {
+            // Config, not state: fixed when the muxer was created.
+            cid: _,
+            host_sock_path: _,
+            max_connections: _,
+            // Kept: the host socket stays registered, so the backend keeps
+            // accepting host connections; so does its epoll set.
+            host_sock: _,
+            epoll: _,
+            // Emptied above by `remove_connection` and `remove_listener`
+            // (the latter also drops the `LocalStream` fds from
+            // `pending_connections` and their events from `ready_events`);
+            // only the `HostSock` listener stays.
+            conn_map,
+            listener_map: _,
+            pending_connections: _,
+            ready_events: _,
+            local_port_set,
+            // Cleared: they refer to the connections just dropped.
+            rxq,
+            killq,
+            // Kept on purpose: it keeps counting up, so a new host-initiated
+            // connection never reuses a port a dropped one had.
+            local_port_last: _,
+            // Kept: metrics are cumulative.
+            metrics: _,
+        } = self;
+        debug_assert!(conn_map.is_empty() && local_port_set.is_empty());
+        *rxq = MuxerRxQ::new();
+        *killq = MuxerKillQ::new();
         dropped
     }
 

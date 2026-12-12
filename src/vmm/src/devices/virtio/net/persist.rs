@@ -168,15 +168,48 @@ impl Net {
         if state.config_space.guest_mac != self.guest_mac {
             return Err(crate::devices::virtio::persist::PersistError::InvalidInput);
         }
-        // As in `prepare_save`, minus handing a deferred frame to the guest:
-        // the restored queue's `next_avail` already points before them.
-        self.rx_buffer.iovec.clear();
-        self.rx_buffer.used_bytes = 0;
-        self.rx_buffer.used_descriptors = 0;
         let activated = self.is_activated();
-        let (queues, events) = (&mut self.queues, &self.queue_evts);
+        // Every field is named, so a new `Net` field fails to compile here
+        // until it is decided what the reset does with it.
+        let Net {
+            // Config, not state: fixed when the device was created.
+            id: _,
+            dmb_size_mib: _,
+            avail_features: _,
+            config_space: _,
+            guest_mac: _,
+            // Kept: the tap stays open and registered; its queued frames are
+            // drained below.
+            tap,
+            // Restored from the mark.
+            acked_features,
+            queues,
+            mmds_ns,
+            rx_rate_limiter,
+            tx_rate_limiter,
+            // Cleared: a frame deferred for lack of RX buffers, as in
+            // `prepare_save` minus handing it to the guest (the restored
+            // queue's `next_avail` already points before it).
+            rx_buffer,
+            // Kept: the eventfds stay registered with the event manager.
+            // The queue kicks are drained by `reset_queues`.
+            queue_evts,
+            activate_evt: _,
+            // Kept: the device stays activated, with the same memory and
+            // interrupt.
+            device_state: _,
+            // Kept: scratch buffers, rewritten in full before each use.
+            rx_frame_buf: _,
+            tx_frame_headers: _,
+            tx_buffer: _,
+            // Kept: metrics are cumulative.
+            metrics: _,
+        } = self;
+        rx_buffer.iovec.clear();
+        rx_buffer.used_bytes = 0;
+        rx_buffer.used_descriptors = 0;
         let mut queues: Vec<&mut _> = queues.iter_mut().collect();
-        let events: Vec<&_> = events.iter().collect();
+        let events: Vec<&_> = queue_evts.iter().collect();
         state.virtio_state.reset_queues(
             VirtioDeviceType::Net,
             activated,
@@ -184,10 +217,10 @@ impl Net {
             &events,
             mem,
         )?;
-        self.acked_features = state.virtio_state.acked_features;
+        *acked_features = state.virtio_state.acked_features;
         // The MMDS TCP connections and pending replies belong to the discarded
         // timeline: rebuild the stack as at the mark, keeping the data store.
-        self.mmds_ns = match (&state.mmds_ns, self.mmds_ns.take()) {
+        *mmds_ns = match (&state.mmds_ns, mmds_ns.take()) {
             (Some(saved), Some(current)) => Some(
                 MmdsNetworkStack::restore(current.mmds, saved)
                     .expect("MmdsNetworkStack::restore always returns Ok"),
@@ -196,14 +229,11 @@ impl Net {
         };
         // Token buckets go back to the mark, as for the block device. Only
         // timerfd handling can fail here, which has no better error.
-        self.rx_rate_limiter
+        rx_rate_limiter
             .restore_in_place(&state.rx_rate_limiter_state)
-            .and_then(|()| {
-                self.tx_rate_limiter
-                    .restore_in_place(&state.tx_rate_limiter_state)
-            })
+            .and_then(|()| tx_rate_limiter.restore_in_place(&state.tx_rate_limiter_state))
             .map_err(|_| crate::devices::virtio::persist::PersistError::InvalidInput)?;
-        Ok(self.tap.drain())
+        Ok(tap.drain())
     }
 }
 

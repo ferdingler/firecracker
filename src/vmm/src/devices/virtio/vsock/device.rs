@@ -61,7 +61,7 @@ pub(crate) const AVAIL_FEATURES: u64 = (1 << VIRTIO_F_VERSION_1 as u64)
 /// Structure representing the vsock device.
 #[derive(Debug)]
 pub struct Vsock<B> {
-    cid: u64,
+    pub(crate) cid: u64,
     pub(crate) dmb_size_mib: Option<DmbSizeMib>,
     pub(crate) queues: Vec<VirtQueue>,
     pub(crate) queue_events: Vec<EventFd>,
