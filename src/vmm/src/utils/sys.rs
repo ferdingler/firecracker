@@ -203,6 +203,19 @@ pub(crate) fn mmap_read_shared(fd: RawFd, offset: u64, len: usize) -> SysResult<
     }
 }
 
+/// `fstat(fd)`: the file's device and inode.
+pub(crate) fn file_id(fd: RawFd) -> SysResult<(u64, u64)> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` is valid for the kernel to write; the result is checked
+    // before `st` is read.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(errno());
+    }
+    // SAFETY: fstat succeeded, so it filled `st`.
+    let st = unsafe { st.assume_init() };
+    Ok((st.st_dev, st.st_ino))
+}
+
 /// `munmap(ptr, len)`.
 ///
 /// # Safety
@@ -430,6 +443,14 @@ pub(crate) mod stubs {
 
     pub(crate) unsafe fn munmap(ptr: *const u8, len: usize) {
         unsafe { touch_read(ptr, len) };
+    }
+
+    pub(crate) fn file_id(_fd: RawFd) -> SysResult<(u64, u64)> {
+        if kani::any() {
+            Ok((kani::any(), kani::any()))
+        } else {
+            Err(any_errno())
+        }
     }
 
     /// The pages are dropped and fault in again with any contents (a

@@ -31,7 +31,7 @@
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 
 use vm_memory::GuestMemoryRegion;
 
@@ -89,14 +89,11 @@ unsafe impl Sync for ReadOnlyMap {}
 
 impl ReadOnlyMap {
     fn new(file: &File, offset: u64, len: usize) -> std::io::Result<Self> {
+        // The id first: nothing to undo if it fails.
+        let id = sys::file_id(file.as_raw_fd()).map_err(std::io::Error::from_raw_os_error)?;
         let ptr = sys::mmap_read_shared(file.as_raw_fd(), offset, len)
             .map_err(std::io::Error::from_raw_os_error)?;
-        let meta = file.metadata()?;
-        Ok(Self {
-            ptr,
-            len,
-            id: (meta.dev(), meta.ino()),
-        })
+        Ok(Self { ptr, len, id })
     }
 }
 
@@ -883,6 +880,7 @@ pub(crate) mod verification {
     #[kani::proof]
     #[kani::stub(sys::mmap_read_shared, sys::stubs::mmap_read_shared)]
     #[kani::stub(sys::munmap, sys::stubs::munmap)]
+    #[kani::stub(sys::file_id, sys::stubs::file_id)]
     fn verify_read_only_map() {
         // SAFETY: the descriptor is only passed to the stubbed calls, and
         // the `File` is forgotten, not closed.
