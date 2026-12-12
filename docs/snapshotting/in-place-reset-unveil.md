@@ -103,3 +103,36 @@ directory, `unveil-runs/fc-reset/`, outside this repository.
 
 Re-marking with async writes in flight is safe (the mark drains the ring before
 starting the overlay), and kicking vCPUs during a reset had no violation.
+
+## Second run (commit 4f6f801cf, after the fixes)
+
+A second run with the same settings checked the code with the fixes above in
+place. It found 16 more findings, all reproduced by a failing test and
+agent-confirmed (5 medium, 11 low; none high), in 14 root causes. Seven come
+from the fixes themselves; the rest are older gaps the first run did not model.
+None is fixed yet.
+
+Medium:
+
+- **The incomplete-reset guard lives in the reset point** (72b52435a): a failed
+  mark after a failed reset drops it, so `Resume` runs a partly reset microVM,
+  and a snapshot of a partly reset microVM is not refused.
+- **The reset pre-check misses vsock and net conditions** (72b52435a): a reset
+  those devices refuse still fails after memory and drives were put back.
+- **A Diff snapshot after a reset misses a used-ring page** a device wrote
+  before the mark: the mark takes its dirty bitmap without committing the
+  devices' dirty pages first.
+- **A partial async write that skipped its copy-up** behind a whole-chunk write
+  that then failed marks the chunk dirty with stale bytes in the rest of it
+  (ec8c13697).
+
+Low: a bad `dirty_bitmap_path` makes the microVM unresumable; a mark refused by
+the timer check has already sent the vsock transport reset event (4f6f801cf),
+and a mark with no free event buffer sends none while the reset still drops the
+connections; a Diff snapshot into the loaded memory file changes what a later
+reset restores (A7); a `PATCH /drives` whose drain fails drops in-flight writes
+(ec8c13697); the reset leaves `config.rate_limiter` and `discard_supported`
+stale; a failed drain in a guest device reset panics (predates the feature); a
+late vCPU reply after a timed-out fan-out answers the next command; a pause or
+resume that fails part way leaves the instance state out of step with the vCPUs,
+and a reset is not refused then.
