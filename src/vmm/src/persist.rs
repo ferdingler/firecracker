@@ -6,6 +6,7 @@
 use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -156,17 +157,33 @@ pub fn create_snapshot(
         |msg: String| CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(msg));
 
     // A marked reset reads the pages it did not copy from the snapshot memory
-    // file the VM was loaded from: writing that file would change the mark.
-    if vmm
-        .reset_point
-        .as_ref()
-        .is_some_and(|rp| rp.reads_from(&params.mem_file_path))
-    {
-        return Err(not_allowed(
-            "the memory file is the one the in-place reset mark reads pages from: write the \
-             snapshot to another file, or mark again after loading from another one"
-                .into(),
-        ));
+    // file the VM was loaded from, and a marked drive's backing file is the
+    // drive as marked: writing either would change the mark. Every file the
+    // request writes is compared by device and inode.
+    if let Some(rp) = vmm.reset_point.as_ref() {
+        let outputs = params.drive_outputs.iter().map(|o| &o.path);
+        let written = [&params.snapshot_path, &params.mem_file_path]
+            .into_iter()
+            .chain(outputs);
+        let mut backing = Vec::new();
+        let _ = vmm.device_manager.for_each_writable_drive(|_, block| {
+            if let Ok(m) = std::fs::metadata(block.backing_path()) {
+                backing.push((m.dev(), m.ino()));
+            }
+            Ok(())
+        });
+        for path in written {
+            let is_backing =
+                std::fs::metadata(path).is_ok_and(|m| backing.contains(&(m.dev(), m.ino())));
+            if is_backing || rp.reads_from(path) {
+                return Err(not_allowed(format!(
+                    "{} is a file the in-place reset mark reads from (its memory file or a \
+                     marked drive's backing file): write the snapshot to another file, or mark \
+                     again after loading from another one",
+                    path.display()
+                )));
+            }
+        }
     }
 
     // A drive with writes since an in-place reset mark has them only in its

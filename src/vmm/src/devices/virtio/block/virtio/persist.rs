@@ -110,6 +110,11 @@ impl VirtioBlock {
         }
     }
 
+    /// The path the backing file was opened by.
+    pub fn backing_path(&self) -> &str {
+        &self.config.path_on_host
+    }
+
     /// Whether the guest can write this drive.
     pub fn is_writable(&self) -> bool {
         !self.config.is_read_only
