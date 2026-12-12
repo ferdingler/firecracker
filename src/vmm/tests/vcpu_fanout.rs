@@ -73,8 +73,8 @@ fn test_pause_after_vcpu0_exit_leaves_no_stale_reply() {
     let stale = {
         let v = vmm.lock().unwrap();
         let kvm_vm = v.vm.as_kvm().unwrap();
-        let handles = kvm_vm.vcpus_handles();
-        handles[1].response_receiver().try_recv()
+        let mut handles = kvm_vm.vcpus_handles();
+        handles[1].try_recv_response()
     };
     let msg = format!(
         "Pause -> {:?}, state {:?}, vCPU1 channel after Pause: {:?}",

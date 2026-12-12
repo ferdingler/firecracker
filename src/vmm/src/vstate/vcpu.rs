@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Barrier};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
 
 use kvm_bindings::{KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN};
@@ -100,13 +100,17 @@ pub struct Vcpu {
     #[cfg(feature = "gdb")]
     gdb_event: Option<Sender<usize>>,
     /// The receiving end of events channel owned by the vcpu side.
-    event_receiver: Receiver<VcpuEvent>,
+    event_receiver: Receiver<(u64, VcpuEvent)>,
     /// The transmitting end of the events channel which will be given to the handler.
-    event_sender: Option<Sender<VcpuEvent>>,
+    event_sender: Option<Sender<(u64, VcpuEvent)>>,
     /// The receiving end of the responses channel which will be given to the handler.
-    response_receiver: Option<Receiver<VcpuResponse>>,
+    response_receiver: Option<Receiver<(u64, VcpuResponse)>>,
     /// The transmitting end of the responses channel owned by the vcpu side.
-    response_sender: Sender<VcpuResponse>,
+    response_sender: Sender<(u64, VcpuResponse)>,
+    /// Sequence number of the event being handled. Every reply carries it, so
+    /// the handle can tell the answer to its latest command from a late answer
+    /// to an earlier one.
+    seq: u64,
 }
 
 /// States of the vCPU thread's run loop.
@@ -151,6 +155,7 @@ impl Vcpu {
             event_sender: Some(event_sender),
             response_receiver: Some(response_receiver),
             response_sender,
+            seq: 0,
             #[cfg(feature = "gdb")]
             gdb_event: None,
             kvm_vcpu,
@@ -268,13 +273,11 @@ impl Vcpu {
         let mut state = VcpuRunState::Running;
 
         // Break this emulation loop on any transition request/external event.
-        match self.event_receiver.try_recv() {
+        match self.recv_event(true) {
             // Running ---- Pause ----> Paused
             Ok(VcpuEvent::Pause) => {
                 // Nothing special to do.
-                self.response_sender
-                    .send(VcpuResponse::Paused)
-                    .expect("vcpu channel unexpectedly closed");
+                self.respond(VcpuResponse::Paused);
 
                 #[cfg(target_arch = "x86_64")]
                 self.kvm_vcpu.kvmclock_ctrl();
@@ -283,32 +286,24 @@ impl Vcpu {
                 state = VcpuRunState::Paused;
             }
             Ok(VcpuEvent::Resume) => {
-                self.response_sender
-                    .send(VcpuResponse::Resumed)
-                    .expect("vcpu channel unexpectedly closed");
+                self.respond(VcpuResponse::Resumed);
             }
             // SaveState cannot be performed on a running Vcpu.
             Ok(VcpuEvent::SaveState) => {
-                self.response_sender
-                    .send(VcpuResponse::NotAllowed(String::from(
-                        "save/restore unavailable while running",
-                    )))
-                    .expect("vcpu channel unexpectedly closed");
+                self.respond(VcpuResponse::NotAllowed(String::from(
+                    "save/restore unavailable while running",
+                )));
             }
             // DumpCpuConfig cannot be performed on a running Vcpu.
             Ok(VcpuEvent::DumpCpuConfig) => {
-                self.response_sender
-                    .send(VcpuResponse::NotAllowed(String::from(
-                        "cpu config dump is unavailable while running",
-                    )))
-                    .expect("vcpu channel unexpectedly closed");
+                self.respond(VcpuResponse::NotAllowed(String::from(
+                    "cpu config dump is unavailable while running",
+                )));
             }
             Ok(VcpuEvent::ResetState(..)) => {
-                self.response_sender
-                    .send(VcpuResponse::NotAllowed(String::from(
-                        "reset is unavailable while running",
-                    )))
-                    .expect("vcpu channel unexpectedly closed");
+                self.respond(VcpuResponse::NotAllowed(String::from(
+                    "reset is unavailable while running",
+                )));
             }
             Ok(VcpuEvent::Finish) => return VcpuRunState::Finished,
             // Unhandled exit of the other end.
@@ -323,9 +318,29 @@ impl Vcpu {
         state
     }
 
+    /// Receives the next event and remembers its sequence number for the replies.
+    fn recv_event(&mut self, nonblocking: bool) -> Result<VcpuEvent, TryRecvError> {
+        let (seq, event) = if nonblocking {
+            self.event_receiver.try_recv()?
+        } else {
+            self.event_receiver
+                .recv()
+                .map_err(|_| TryRecvError::Disconnected)?
+        };
+        self.seq = seq;
+        Ok(event)
+    }
+
+    /// Sends a reply to the event being handled.
+    fn respond(&self, response: VcpuResponse) {
+        self.response_sender
+            .send((self.seq, response))
+            .expect("vcpu channel unexpectedly closed");
+    }
+
     // This is the main loop of the `Paused` state.
     fn paused(&mut self) -> VcpuRunState {
-        match self.event_receiver.recv() {
+        match self.recv_event(false) {
             // Paused ---- Resume ----> Running
             Ok(VcpuEvent::Resume) => {
                 if self.kvm_vcpu.fd.get_kvm_run().immediate_exit == 1u8 {
@@ -335,16 +350,12 @@ impl Vcpu {
                     );
                     self.kvm_vcpu.fd.set_kvm_immediate_exit(0);
                 }
-                self.response_sender
-                    .send(VcpuResponse::Resumed)
-                    .expect("vcpu channel unexpectedly closed");
+                self.respond(VcpuResponse::Resumed);
                 // Move to 'running' state.
                 VcpuRunState::Running
             }
             Ok(VcpuEvent::Pause) => {
-                self.response_sender
-                    .send(VcpuResponse::Paused)
-                    .expect("vcpu channel unexpectedly closed");
+                self.respond(VcpuResponse::Paused);
                 VcpuRunState::Paused
             }
             Ok(VcpuEvent::SaveState) => {
@@ -352,14 +363,10 @@ impl Vcpu {
                 self.kvm_vcpu
                     .save_state()
                     .map(|vcpu_state| {
-                        self.response_sender
-                            .send(VcpuResponse::SavedState(Box::new(vcpu_state)))
-                            .expect("vcpu channel unexpectedly closed");
+                        self.respond(VcpuResponse::SavedState(Box::new(vcpu_state)));
                     })
                     .unwrap_or_else(|err| {
-                        self.response_sender
-                            .send(VcpuResponse::Error(VcpuError::VcpuResponse(err)))
-                            .expect("vcpu channel unexpectedly closed");
+                        self.respond(VcpuResponse::Error(VcpuError::VcpuResponse(err)));
                     });
 
                 VcpuRunState::Paused
@@ -368,14 +375,10 @@ impl Vcpu {
                 self.kvm_vcpu
                     .dump_cpu_config()
                     .map(|cpu_config| {
-                        self.response_sender
-                            .send(VcpuResponse::DumpedCpuConfig(Box::new(cpu_config)))
-                            .expect("vcpu channel unexpectedly closed");
+                        self.respond(VcpuResponse::DumpedCpuConfig(Box::new(cpu_config)));
                     })
                     .unwrap_or_else(|err| {
-                        self.response_sender
-                            .send(VcpuResponse::Error(VcpuError::VcpuResponse(err)))
-                            .expect("vcpu channel unexpectedly closed");
+                        self.respond(VcpuResponse::Error(VcpuError::VcpuResponse(err)));
                     });
 
                 VcpuRunState::Paused
@@ -385,9 +388,7 @@ impl Vcpu {
                     Ok(()) => VcpuResponse::StateReset,
                     Err(err) => VcpuResponse::Error(VcpuError::VcpuResponse(err)),
                 };
-                self.response_sender
-                    .send(response)
-                    .expect("vcpu channel unexpectedly closed");
+                self.respond(response);
                 VcpuRunState::Paused
             }
             Ok(VcpuEvent::Finish) => VcpuRunState::Finished,
@@ -409,11 +410,9 @@ impl Vcpu {
         }
         // From this state we only accept going to finished.
         loop {
-            self.response_sender
-                .send(VcpuResponse::Exited(exit_code))
-                .expect("vcpu channel unexpectedly closed");
+            self.respond(VcpuResponse::Exited(exit_code));
             // Wait for and only accept 'VcpuEvent::Finish'.
-            if let Ok(VcpuEvent::Finish) = self.event_receiver.recv() {
+            if let Ok(VcpuEvent::Finish) = self.recv_event(false) {
                 break;
             }
         }
@@ -601,8 +600,16 @@ impl fmt::Debug for VcpuResponse {
 /// Wrapper over Vcpu that hides the underlying interactions with the Vcpu thread.
 #[derive(Debug)]
 pub struct VcpuHandle {
-    event_sender: Sender<VcpuEvent>,
-    response_receiver: Receiver<VcpuResponse>,
+    event_sender: Sender<(u64, VcpuEvent)>,
+    response_receiver: Receiver<(u64, VcpuResponse)>,
+    /// Sequence number of the last event sent. Replies with another number
+    /// answer an earlier event and are dropped.
+    last_seq: u64,
+    /// Sequence number of the last `Pause` or `Resume` sent.
+    state_seq: u64,
+    /// The vCPU thread answered the last `Pause` or `Resume` sent, and it was a
+    /// `Pause`: the vCPU is known to be parked.
+    paused: bool,
     /// VcpuFd
     pub vcpu_fd: VcpuFd,
     // Rust JoinHandles have to be wrapped in Option if you ever plan on 'join()'ing them.
@@ -623,14 +630,18 @@ impl VcpuHandle {
     /// + `response_received`: [`Received`] from which the vcpu's responses can be read.
     /// + `vcpu_thread`: A [`JoinHandle`] for the vcpu thread.
     pub fn new(
-        event_sender: Sender<VcpuEvent>,
-        response_receiver: Receiver<VcpuResponse>,
+        event_sender: Sender<(u64, VcpuEvent)>,
+        response_receiver: Receiver<(u64, VcpuResponse)>,
         vcpu_fd: VcpuFd,
         vcpu_thread: thread::JoinHandle<()>,
     ) -> Self {
         Self {
             event_sender,
             response_receiver,
+            last_seq: 0,
+            state_seq: 0,
+            // A vCPU thread starts parked.
+            paused: true,
             vcpu_fd,
             vcpu_thread: Some(vcpu_thread),
         }
@@ -641,9 +652,14 @@ impl VcpuHandle {
     ///
     /// When [`vmm_sys_util::linux::signal::Killable::kill`] errors.
     pub fn send_event(&mut self, event: VcpuEvent) -> Result<(), VcpuSendEventError> {
+        self.last_seq += 1;
+        if matches!(event, VcpuEvent::Pause | VcpuEvent::Resume) {
+            self.state_seq = self.last_seq;
+            self.paused = false;
+        }
         // Use expect() to crash if the other thread closed this channel.
         self.event_sender
-            .send(event)
+            .send((self.last_seq, event))
             .expect("event sender channel closed on vcpu end.");
         // Kick the vcpu so it picks up the message.
         // Add a fence to ensure the write is visible to the vpu thread
@@ -657,9 +673,43 @@ impl VcpuHandle {
         Ok(())
     }
 
-    /// Returns a reference to the [`Received`] from which the vcpu's responses can be read.
-    pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
-        &self.response_receiver
+    /// True if the vCPU thread is known to be parked: its latest `Pause` or `Resume`
+    /// was a `Pause` and the thread answered it. Anything else (a `Resume` sent, a
+    /// `Pause` not answered yet or that timed out) is not known to be paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Notes a reply that was read: a `Paused` answering the latest `Pause` or
+    /// `Resume` sent makes the vCPU known paused.
+    fn note_response(&mut self, seq: u64, response: &VcpuResponse) {
+        if seq == self.state_seq && matches!(response, VcpuResponse::Paused) {
+            self.paused = true;
+        }
+    }
+
+    /// Waits up to `timeout` for the answer to the last event sent. Replies to earlier
+    /// events (late ones, after a timeout) are dropped. An `Exited` is returned whichever
+    /// event it came with: the thread leaves for good.
+    pub fn recv_response(&mut self, timeout: Duration) -> Result<VcpuResponse, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (seq, response) = self.response_receiver.recv_timeout(left)?;
+            if seq == self.last_seq || matches!(response, VcpuResponse::Exited(_)) {
+                self.note_response(seq, &response);
+                return Ok(response);
+            }
+            self.note_response(seq, &response);
+            warn!("Dropping late response of vCPU to an earlier event: {response:?}");
+        }
+    }
+
+    /// Takes a reply that is already queued, whichever event it answers.
+    pub fn try_recv_response(&mut self) -> Result<VcpuResponse, TryRecvError> {
+        let (seq, response) = self.response_receiver.try_recv()?;
+        self.note_response(seq, &response);
+        Ok(response)
     }
 }
 
@@ -682,7 +732,7 @@ impl Drop for VcpuHandle {
                 }
                 // Unexpected: a response was still queued at teardown. Discard
                 // it and keep waiting for the thread to exit.
-                Ok(response) => {
+                Ok((_, response)) => {
                     warn!("Discarding unexpected vCPU response during teardown: {response:?}");
                 }
             }
@@ -1046,8 +1096,7 @@ pub(crate) mod tests {
             .expect("failed to send event to vcpu");
         assert_eq!(
             handle
-                .response_receiver()
-                .recv_timeout(RECV_TIMEOUT_SEC)
+                .recv_response(RECV_TIMEOUT_SEC)
                 .expect("did not receive event response from vcpu"),
             response
         );
@@ -1098,7 +1147,7 @@ pub(crate) mod tests {
         let (_, mut vcpu) = setup_vcpu(0x1000);
 
         let event_sender = vcpu.event_sender.take().expect("vCPU already started");
-        let _ = event_sender.send(VcpuEvent::Resume);
+        let _ = event_sender.send((0, VcpuEvent::Resume));
         vcpu.kvm_vcpu.fd.set_kvm_immediate_exit(1);
         // paused is expected to coerce immediate_exit to 0 when receiving a VcpuEvent::Resume
         let _ = vcpu.paused();
@@ -1142,6 +1191,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_late_reply_is_not_the_answer_to_a_later_event() {
+        let (_vm, mut vcpu_handle, _) = vcpu_configured_for_boot();
+
+        // Two events in a row, the first one's reply not read (as after a timeout).
+        vcpu_handle.send_event(VcpuEvent::Resume).unwrap();
+        vcpu_handle.send_event(VcpuEvent::Pause).unwrap();
+        // The Resumed reply is for the first event; only Paused answers the second.
+        assert_eq!(
+            vcpu_handle.recv_response(RECV_TIMEOUT_SEC).unwrap(),
+            VcpuResponse::Paused
+        );
+        assert!(vcpu_handle.is_paused());
+
+        // A Resume in flight makes the vCPU not known paused, even if the reply of an
+        // earlier Pause arrives later.
+        vcpu_handle.send_event(VcpuEvent::Resume).unwrap();
+        assert!(!vcpu_handle.is_paused());
+        assert_eq!(
+            vcpu_handle.recv_response(RECV_TIMEOUT_SEC).unwrap(),
+            VcpuResponse::Resumed
+        );
+        assert!(!vcpu_handle.is_paused());
+
+        vcpu_handle.send_event(VcpuEvent::Finish).unwrap();
+    }
+
+    #[test]
     fn test_vcpu_save_state_events() {
         let (_vm, mut vcpu_handle, _vcpu_exit_evt) = vcpu_configured_for_boot();
 
@@ -1163,8 +1239,7 @@ pub(crate) mod tests {
             .send_event(VcpuEvent::SaveState)
             .expect("failed to send event to vcpu");
         match vcpu_handle
-            .response_receiver()
-            .recv_timeout(RECV_TIMEOUT_SEC)
+            .recv_response(RECV_TIMEOUT_SEC)
             .expect("did not receive event response from vcpu")
         {
             VcpuResponse::SavedState(_) => {}
@@ -1183,8 +1258,7 @@ pub(crate) mod tests {
             .send_event(VcpuEvent::DumpCpuConfig)
             .expect("Failed to send an event to vcpu.");
         match vcpu_handle
-            .response_receiver()
-            .recv_timeout(RECV_TIMEOUT_SEC)
+            .recv_response(RECV_TIMEOUT_SEC)
             .expect("Could not receive a response from vcpu.")
         {
             VcpuResponse::DumpedCpuConfig(_) => (),

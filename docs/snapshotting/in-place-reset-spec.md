@@ -75,7 +75,8 @@ A mark is refused unless the microVM is paused, tracks dirty pages, runs on
 aarch64 and has only supported devices (MMIO virtio-block on raw images with one
 queue and no worker threads, virtio-net, virtio-vsock), and while the guest
 handles an arch timer interrupt on any vCPU (A5: that interrupt's active state
-could not be put back). A reset is refused without a mark, or on a running
+could not be put back), or unless every vCPU is known paused (a pause or
+resume that failed part way leaves that unknown). A reset is refused without a mark, or on a running
 microVM without `resume_vm`. A request refused for one of these reasons changes
 nothing; in particular a refused mark keeps an earlier one.
 

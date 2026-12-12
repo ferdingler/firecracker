@@ -338,32 +338,18 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Drops replies a vCPU left in its channel (an answer that arrived after
-    /// `RECV_TIMEOUT_SEC`, or one nobody read), so that they are not taken as the
-    /// answers to the next fan-out. Called before every fan-out of this file.
-    /// An `Exited` reply is kept in `exited_codes` for the exit handler.
-    fn discard_stale_responses(&self, handles: &[crate::vstate::vcpu::VcpuHandle]) {
-        for (idx, handle) in handles.iter().enumerate() {
-            for stale in handle.response_receiver().try_iter() {
-                self.keep_exit_code(&stale);
-                crate::logger::warn!("Dropping stale response from vCPU {}: {:?}", idx, stale);
-            }
-        }
-    }
-
-    /// Waits for one reply from every vCPU, always reading all of them (even after
-    /// a mismatch), so that no reply is left queued for the next command. An
-    /// `Exited` reply is kept in `exited_codes` for the exit handler.
+    /// Waits for one reply from every vCPU to the command just sent, always reading
+    /// all of them (even after a mismatch). Replies to earlier commands (late ones) are
+    /// dropped by the handle. An `Exited` reply is kept in `exited_codes` for the exit
+    /// handler.
     fn collect_responses(
         &self,
-        handles: &[crate::vstate::vcpu::VcpuHandle],
+        handles: &mut [crate::vstate::vcpu::VcpuHandle],
     ) -> Vec<Result<crate::VcpuResponse, std::sync::mpsc::RecvTimeoutError>> {
         handles
-            .iter()
+            .iter_mut()
             .map(|handle| {
-                let response = handle
-                    .response_receiver()
-                    .recv_timeout(crate::RECV_TIMEOUT_SEC);
+                let response = handle.recv_response(crate::RECV_TIMEOUT_SEC);
                 if let Ok(response) = &response {
                     self.keep_exit_code(response);
                 }
@@ -382,23 +368,27 @@ impl KvmVm {
         }
     }
 
-    /// Takes the exit codes kept by `discard_stale_responses` and
-    /// `collect_responses`.
+    /// Takes the exit codes kept by `collect_responses`.
     pub fn take_exited_codes(&self) -> Vec<crate::FcExitCode> {
         std::mem::take(&mut *self.common.exited_codes.lock().expect("Poisoned lock"))
+    }
+
+    /// True if every vCPU thread answered its latest `Pause`/`Resume` with `Paused`.
+    /// A pause or resume that failed part way leaves this false.
+    pub fn all_vcpus_paused(&self) -> bool {
+        self.vcpus_handles().iter().all(|handle| handle.is_paused())
     }
 
     /// Sends a pause event to all vCPUs and waits for acknowledgement.
     pub fn pause_vcpus(&self) -> Result<(), crate::VmmError> {
         let mut handles = self.vcpus_handles();
-        self.discard_stale_responses(&handles);
         handles
             .iter_mut()
             .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Pause))
             .map_err(|_| crate::VmmError::VcpuMessage)?;
 
         if self
-            .collect_responses(&handles)
+            .collect_responses(&mut handles)
             .iter()
             .any(|response| !matches!(response, Ok(crate::VcpuResponse::Paused)))
         {
@@ -410,14 +400,13 @@ impl KvmVm {
     /// Sends a resume event to all vCPUs and waits for acknowledgement.
     pub fn resume_vcpus(&self) -> Result<(), crate::VmmError> {
         let mut handles = self.vcpus_handles();
-        self.discard_stale_responses(&handles);
         handles
             .iter_mut()
             .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Resume))
             .map_err(|_| crate::VmmError::VcpuMessage)?;
 
         if self
-            .collect_responses(&handles)
+            .collect_responses(&mut handles)
             .iter()
             .any(|response| !matches!(response, Ok(crate::VcpuResponse::Resumed)))
         {
@@ -436,7 +425,6 @@ impl KvmVm {
         if handles.len() != states.len() || reinit.len() != states.len() {
             return Err(crate::VmmError::VcpuMessage);
         }
-        self.discard_stale_responses(&handles);
         for ((handle, state), reinit) in handles.iter_mut().zip(states).zip(reinit) {
             handle
                 .send_event(crate::VcpuEvent::ResetState(state.clone(), *reinit))
@@ -444,7 +432,7 @@ impl KvmVm {
         }
         // Report the first failure, after every vCPU's reply has been read.
         let mut result = Ok(());
-        for response in self.collect_responses(&handles) {
+        for response in self.collect_responses(&mut handles) {
             match response {
                 Ok(crate::VcpuResponse::StateReset) => (),
                 other if result.is_ok() => {
@@ -470,12 +458,8 @@ impl KvmVm {
         }
 
         let vcpu_responses = handles
-            .iter()
-            .map(|handle| {
-                handle
-                    .response_receiver()
-                    .recv_timeout(crate::RECV_TIMEOUT_SEC)
-            })
+            .iter_mut()
+            .map(|handle| handle.recv_response(crate::RECV_TIMEOUT_SEC))
             .collect::<Result<Vec<crate::VcpuResponse>, _>>()
             .map_err(|_| MicrovmStateError::UnexpectedVcpuResponse)?;
 
@@ -507,12 +491,8 @@ impl KvmVm {
         }
 
         let vcpu_responses = handles
-            .iter()
-            .map(|handle| {
-                handle
-                    .response_receiver()
-                    .recv_timeout(crate::RECV_TIMEOUT_SEC)
-            })
+            .iter_mut()
+            .map(|handle| handle.recv_response(crate::RECV_TIMEOUT_SEC))
             .collect::<Result<Vec<crate::VcpuResponse>, _>>()
             .map_err(|_| DumpCpuConfigError::UnexpectedResponse)?;
 

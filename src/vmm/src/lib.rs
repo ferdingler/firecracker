@@ -553,7 +553,14 @@ impl Vmm {
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
         self.device_manager.kick_virtio_devices();
-        kvm_vm.resume_vcpus()?;
+        if let Err(err) = kvm_vm.resume_vcpus() {
+            // Some vCPUs may run now. Park them again so the state stays true; if that
+            // fails too, the microVM is not paused and must not be reset or marked.
+            if kvm_vm.pause_vcpus().is_err() {
+                self.instance_info.state = VmState::Running;
+            }
+            return Err(err);
+        }
         self.instance_info.state = VmState::Running;
         Ok(())
     }
@@ -1005,11 +1012,11 @@ impl MutEventSubscriber for Vmm {
                             break 'exit_code status;
                         }
                         // Query each vcpu for their exit_code.
-                        let handles = kvm_vm.vcpus_handles();
-                        for handle in handles.iter() {
+                        let mut handles = kvm_vm.vcpus_handles();
+                        for handle in handles.iter_mut() {
                             // Drain all vcpu responses that are pending from this vcpu
                             // until we find an exit status.
-                            for response in handle.response_receiver().try_iter() {
+                            while let Ok(response) = handle.try_recv_response() {
                                 if let VcpuResponse::Exited(status) = response {
                                     // It could be that some vcpus exited successfully while
                                     // others errored out. Thus make sure that error exits from

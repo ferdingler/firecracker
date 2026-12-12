@@ -293,7 +293,9 @@ impl FirecrackerTarget {
         let cpu_handle = &mut handles[tid_to_vcpuid(tid)];
 
         cpu_handle.send_event(VcpuEvent::Pause)?;
-        let _ = cpu_handle.response_receiver().recv()?;
+        let _ = cpu_handle
+            .recv_response(crate::RECV_TIMEOUT_SEC)
+            .map_err(|_| GdbTargetError::VcuRequestError)?;
 
         vcpu_state.paused = true;
         Ok(())
@@ -322,7 +324,9 @@ impl FirecrackerTarget {
         let cpu_handle = &mut handles[tid_to_vcpuid(tid)];
         cpu_handle.send_event(VcpuEvent::Resume)?;
 
-        let response = cpu_handle.response_receiver().recv()?;
+        let response = cpu_handle
+            .recv_response(crate::RECV_TIMEOUT_SEC)
+            .map_err(|_| GdbTargetError::VcuRequestError)?;
         if let VcpuResponse::NotAllowed(message) = response {
             error!("Response resume : {message}");
             return Err(GdbTargetError::VcuRequestError);

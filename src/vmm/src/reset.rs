@@ -538,6 +538,9 @@ impl Vmm {
         // Every check before anything changes, so a refused mark leaves the
         // microVM as it was (drives not yet overlaid, an earlier mark kept).
         let kvm_vm = kvm_vm(self)?.clone();
+        if !kvm_vm.all_vcpus_paused() {
+            return Err(err("not every vCPU is known to be paused"));
+        }
         if !kvm_vm.tracks_dirty_pages() {
             return Err(err(
                 "in-place reset needs dirty page tracking (track_dirty_pages)",
@@ -715,6 +718,9 @@ impl Vmm {
     fn reset_paused(&mut self, params: &ResetParams) -> Result<ResetStats, VmmError> {
         if self.instance_info.state != VmState::Paused {
             return Err(err("the VM must be paused"));
+        }
+        if !kvm_vm(self)?.all_vcpus_paused() {
+            return Err(err("not every vCPU is known to be paused"));
         }
         let rp = self
             .reset_point

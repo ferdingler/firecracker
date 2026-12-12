@@ -150,3 +150,11 @@ before the guard is set; the timer check runs before `save_state`, so a refused
 mark sends no vsock transport reset event; the mark commits the devices' dirty
 pages before taking the bitmap; a snapshot into the memory file a marked
 microVM reads pages from is refused (A7).
+
+*Fixed (vCPU fan-out):* every event sent to a vCPU thread carries a sequence
+number and the thread's reply echoes it, so a late reply to an earlier command
+is dropped instead of read as the answer to a later one (`Exited` replies are
+still kept). Each vCPU handle also tracks whether its latest `Pause`/`Resume`
+was a `Pause` the thread answered. A resume that fails part way pauses the
+vCPUs again (and leaves the state `Running` if that fails too), and a mark or
+reset is refused unless every vCPU is known paused.
