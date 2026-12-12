@@ -129,6 +129,11 @@ fn rig() -> Rig {
 
 /// As [`rig`], with drive `b` backed by the file `b_path` if given.
 fn rig_with(b_path: Option<&str>) -> Rig {
+    rig_full(b_path, false)
+}
+
+/// As [`rig_with`], with a vsock device if `with_vsock`.
+fn rig_full(b_path: Option<&str>, with_vsock: bool) -> Rig {
     let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
     let mut event_manager = EventManager::new().unwrap();
     let boot_source: BootSourceConfig = MockBootSourceConfig::new().with_default_boot_args().into();
@@ -145,6 +150,17 @@ fn rig_with(b_path: Option<&str>) -> Rig {
             path = b_path.into();
         }
         resources.set_block_device(drive(id, &path)).unwrap();
+    }
+    let vsock_dir = TempDir::new().unwrap();
+    if with_vsock {
+        resources
+            .set_vsock_device(crate::vmm_config::vsock::VsockDeviceConfig {
+                vsock_id: None,
+                guest_cid: 3,
+                uds_path: vsock_dir.as_path().join("v.sock").to_str().unwrap().into(),
+                dmb_size_mib: None,
+            })
+            .unwrap();
     }
     let vmm = build_microvm_for_boot(
         &InstanceInfo::default(),
@@ -514,4 +530,65 @@ fn test_bad_bitmap_path_is_a_clean_refusal() {
     assert!(!rig.vmm().reset_incomplete);
     rig.vmm().resume_vm().unwrap();
     rig.vmm().stop(FcExitCode::Ok);
+}
+
+/// Guest memory of the vsock event queue and its one buffer.
+const EVQ: u64 = BASE + 0x2_0000;
+const EVQ_BUF: u64 = BASE + 0x3_0000;
+
+/// A mark that fails (R7: "leaves no mark and no overlay") must not show the
+/// guest anything: `save_state` runs `prepare_save`, which publishes a vsock
+/// `TRANSPORT_RESET` on the event queue, before the overlays are started. Here
+/// drive `b` cannot get an overlay, the mark fails, and the guest nevertheless
+/// found a TRANSPORT_RESET event in its event queue and will drop every vsock
+/// connection although nothing was marked.
+#[test]
+fn test_failed_mark_publishes_nothing_to_guest() {
+    use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
+
+    let rig = rig_full(None, true);
+    let evq: &'static VirtQueue<'static> =
+        Box::leak(Box::new(VirtQueue::new(GuestAddress(EVQ), rig.mem, 16)));
+    let rx: &'static VirtQueue<'static> = Box::leak(Box::new(VirtQueue::new(
+        GuestAddress(EVQ + 0x1_0000),
+        rig.mem,
+        16,
+    )));
+    let tx: &'static VirtQueue<'static> = Box::leak(Box::new(VirtQueue::new(
+        GuestAddress(EVQ + 0x2_0000),
+        rig.mem,
+        16,
+    )));
+    evq.dtable[0].set(EVQ_BUF, 4, VIRTQ_DESC_F_WRITE, 0);
+    evq.avail.ring[0].set(0);
+    evq.avail.idx.set(1);
+    rig.mem
+        .write_obj(0xdead_beefu32, GuestAddress(EVQ_BUF))
+        .unwrap();
+    // The guest's vsock driver: gives the device an event buffer and
+    // activates it.
+    rig.vmm()
+        .device_manager
+        .with_virtio_device::<Vsock<VsockUnixBackend>, _, _>("vsock", |v| {
+            v.queues[0] = rx.create_queue();
+            v.queues[1] = tx.create_queue();
+            v.queues[2 /* EVQ_INDEX */] = evq.create_queue();
+            v.set_acked_features(v.avail_features());
+            v.activate(rig.mem.clone(), default_interrupt()).unwrap();
+        })
+        .unwrap();
+
+    rig.break_b();
+    rig.vmm()
+        .mark_reset_point(&MarkParams::default())
+        .unwrap_err();
+    assert!(rig.vmm().reset_point.is_none());
+
+    let used = evq.used.idx.get();
+    let payload: u32 = rig.mem.read_obj(GuestAddress(EVQ_BUF)).unwrap();
+    assert_eq!(
+        used, 0,
+        "the failed mark published a vsock TRANSPORT_RESET event (event payload {payload:#x}) \
+         to the guest"
+    );
 }

@@ -171,18 +171,22 @@ Medium:
 - **A Diff snapshot after a Full snapshot and a reset omits pages the reset
   reverted**: the reset puts back the mark's dirty base only, so pages a
   post-mark snapshot already took and the reset changed again are not in the
-  next Diff.
+  next Diff. Fixed: the pages a reset rewrites join the dirty base.
 
 Low:
 
 - Snapshot output paths: only `mem_file_path` is compared with the marked memory
   file, so `snapshot_path` or a `drive_outputs` path can name a marked drive's
-  backing file or the marked memory file.
+  backing file or the marked memory file. Fixed: all three paths are compared
+  with the memory file and every marked drive's backing file, by device and inode.
 - A mark that fails after saving the state has already sent the vsock transport
   reset event (also found from the vCPU target); a second mark while that event
   is unacknowledged sends another (ff85ff4d3); while the event is deferred, host
-  traffic still reaches the guest.
-- A failed re-mark leaves the dropped mark's dirty accounting set.
+  traffic still reaches the guest. Fixed: a mark does everything that can fail
+  before `save_state` (only `save_state` itself can still refuse it); a
+  published event ends the deferral and a second mark leaves an unacknowledged
+  event alone; host traffic waits while the event is owed.
+- A failed re-mark leaves the dropped mark's dirty accounting set. Fixed.
 - `Overlay::end_write` drops an acknowledged partial write when the gap copy-up
   fails (0dfa48244).
 - `PATCH /drives` after a failed re-mark can still drop an overlay: the guard

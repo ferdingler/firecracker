@@ -150,6 +150,16 @@ fn take_since_mark(kvm_vm: &KvmVm) -> DirtyBitmap {
     since.replace(DirtyBitmap::new()).unwrap_or_default()
 }
 
+/// Count no pages since a mark: there is none.
+fn forget_since_mark(kvm_vm: &KvmVm) {
+    kvm_vm
+        .common
+        .dirty_since_mark
+        .lock()
+        .expect("Poisoned lock")
+        .take();
+}
+
 /// Give back pages [`take_since_mark`] took, for a reset that failed before
 /// it put them back: a retried reset must see them again.
 fn restore_since_mark(kvm_vm: &KvmVm, taken: &DirtyBitmap) {
@@ -167,13 +177,14 @@ fn bit(words: &[u64], p: usize) -> bool {
 }
 
 /// Copy back every page written since the mark; the dirty log is cleared,
-/// which write-protects every page again.
+/// which write-protects every page again. Returns the pages that may have
+/// been rewritten.
 fn reset_memory(
     kvm_vm: &KvmVm,
     rp: &ResetPoint,
     params: &ResetParams,
     stats: &mut ResetStats,
-) -> Result<(), VmmError> {
+) -> Result<DirtyBitmap, VmmError> {
     let mut dirty = take_since_mark(kvm_vm);
     let result = kvm_vm
         .take_dirty_since_last()
@@ -186,7 +197,7 @@ fn reset_memory(
         // What was taken goes back, so a retried reset sees the pages.
         restore_since_mark(kvm_vm, &dirty);
     }
-    result
+    result.map(|()| dirty)
 }
 
 /// [`reset_memory`] for the pages in `dirty`.
@@ -382,7 +393,7 @@ fn reset_memory_hot(
     hot: &mut [Vec<u8>],
     params: &ResetParams,
     stats: &mut ResetStats,
-) -> Result<(), VmmError> {
+) -> Result<DirtyBitmap, VmmError> {
     // Pages that may have been written: Firecracker's own dirty bits, pages
     // a snapshot took from the log, and the log, read without clearing it.
     let mut cand = take_since_mark(kvm_vm);
@@ -393,7 +404,7 @@ fn reset_memory_hot(
         // costs a comparison), so a retried reset sees the pages.
         restore_since_mark(kvm_vm, &cand);
     }
-    result
+    result.map(|()| cand)
 }
 
 /// [`reset_memory_hot`] for the candidate pages `cand`, to which the dirty
@@ -571,23 +582,28 @@ impl Vmm {
                 )));
             }
         }
-        // Saving the state is the last step that can refuse the mark and
-        // changes nothing but what the devices publish to the guest.
-        let vm_info = VmInfo::from(&*self);
-        let mut state = self
-            .save_state(&vm_info)
-            .map_err(|e| err(format!("saving state: {e}")))?;
-        let vcpus = std::mem::take(&mut state.vcpu_states)
-            .into_iter()
-            .map(Arc::new)
-            .collect();
+        // Every step that can fail comes before `save_state`: its
+        // `prepare_save` publishes a vsock `TRANSPORT_RESET` event to the
+        // guest, which a failed mark must not have done. Only `save_state`
+        // itself can still fail after that.
+        //
+        // The drives' pending writes go to the backing file before the
+        // overlays start, as `save_state` would do (it flushes again).
+        self.device_manager
+            .for_each_writable_drive(|_, block| {
+                block.prepare_save();
+                Ok(())
+            })
+            .map_err(err)?;
 
         // From here the earlier mark is gone: re-marking writes a drive's
         // overlay into its backing file. Each writable drive's backing file
         // stays as it is now, and writes go to an overlay (`io::overlay`).
         // A step failing from here on ends the overlays again, so a failed
-        // mark leaves no mark and no overlay (R7).
+        // mark leaves no mark and no overlay (R7), and no pages counted
+        // since it.
         self.reset_point = None;
+        forget_since_mark(&kvm_vm);
         let mut disks = Vec::new();
         let started = self
             .device_manager
@@ -606,6 +622,39 @@ impl Vmm {
             return Err(self.end_overlays(e));
         }
 
+        // Devices report their queue writes to the bitmap only when
+        // committed: without this the pages a device wrote since the last
+        // snapshot would be missing from `base_dirty`. (What `save_state`
+        // writes next stays in the log and the bitmap, which a reset or a
+        // snapshot takes.)
+        self.device_manager.commit_dirty();
+        let base_dirty = match kvm_vm.take_dirty_bitmap() {
+            Ok(base_dirty) => base_dirty,
+            Err(e) => return Err(self.end_overlays(e.into())),
+        };
+        // Pages dirty against the snapshot the VM runs from stay visible to
+        // later snapshots (also if this mark fails from here on); from here
+        // on, count pages written since the mark.
+        *kvm_vm.common.dirty_base.lock().expect("Poisoned lock") = Some(base_dirty.clone());
+        *kvm_vm
+            .common
+            .dirty_since_mark
+            .lock()
+            .expect("Poisoned lock") = Some(DirtyBitmap::new());
+
+        let vm_info = VmInfo::from(&*self);
+        let mut state = match self.save_state(&vm_info) {
+            Ok(state) => state,
+            Err(e) => {
+                forget_since_mark(&kvm_vm);
+                return Err(self.end_overlays(err(format!("saving state: {e}"))));
+            }
+        };
+        let vcpus = std::mem::take(&mut state.vcpu_states)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+
         let uffd = match (kvm_vm.common.uffd.is_some(), params.uffd_refetch) {
             (false, _) => UffdMode::None,
             (true, false) => UffdMode::CopyAll,
@@ -622,29 +671,6 @@ impl Vmm {
             pristine.push(region_pristine);
         }
         info!("in-place reset mark: copied {copied} of {total} guest pages");
-
-        // Pages dirty against the snapshot the VM runs from stay visible to
-        // later snapshots; from here on, count pages written since the mark.
-        kvm_vm
-            .common
-            .dirty_since_mark
-            .lock()
-            .expect("Poisoned lock")
-            .take();
-        // Devices report their queue writes to the bitmap only when
-        // committed: without this the pages a device wrote since the last
-        // snapshot would be missing from `base_dirty`.
-        self.device_manager.commit_dirty();
-        let base_dirty = match kvm_vm.take_dirty_bitmap() {
-            Ok(base_dirty) => base_dirty,
-            Err(e) => return Err(self.end_overlays(e.into())),
-        };
-        *kvm_vm.common.dirty_base.lock().expect("Poisoned lock") = Some(base_dirty.clone());
-        *kvm_vm
-            .common
-            .dirty_since_mark
-            .lock()
-            .expect("Poisoned lock") = Some(DirtyBitmap::new());
 
         self.reset_point = Some(Box::new(ResetPoint {
             state,
@@ -761,13 +787,23 @@ impl Vmm {
         // Memory. Device writes to queue rings are reported to the dirty
         // bitmap only when committed.
         self.device_manager.commit_dirty();
-        if let Some(hot) = &rp.hot {
+        let rewritten = if let Some(hot) = &rp.hot {
             let mut hot = hot.lock().expect("Poisoned lock");
-            reset_memory_hot(&kvm_vm, rp, &mut hot, params, &mut stats)?;
+            reset_memory_hot(&kvm_vm, rp, &mut hot, params, &mut stats)?
         } else {
-            reset_memory(&kvm_vm, rp, params, &mut stats)?;
+            reset_memory(&kvm_vm, rp, params, &mut stats)?
+        };
+        // The next snapshot must hold the pages that differ from the last
+        // one: the mark's own, and those this reset put back (the log or
+        // `dirty_since_mark` no longer shows them, and a snapshot taken
+        // since may hold their pre-reset content). An earlier reset's pages
+        // stay until a snapshot takes them.
+        {
+            let mut base = kvm_vm.common.dirty_base.lock().expect("Poisoned lock");
+            let base = base.get_or_insert_with(DirtyBitmap::new);
+            or_dirty_bitmap(base, &rp.base_dirty);
+            or_dirty_bitmap(base, &rewritten);
         }
-        *kvm_vm.common.dirty_base.lock().expect("Poisoned lock") = Some(rp.base_dirty.clone());
         stats.memory_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         // Drives.

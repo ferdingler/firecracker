@@ -76,8 +76,10 @@ curl --unix-socket /tmp/firecracker.socket -X PUT \
     the reset not yet acknowledged, so after each reset the guest acknowledges
     it again and starts with no connections. If the mark found no free event
     buffer, it sent nothing; then the reset sends the event, or sends it when the
-    guest next posts an event buffer.
-  - Until the guest acknowledges it, data from the host waits. Data from the
+    guest next posts an event buffer. A mark that fails publishes no event. A mark
+    while an earlier event is not yet acknowledged sends no second one.
+  - Until the guest acknowledges it (or, when the event is still owed, is sent
+    it), data from the host waits. Data from the
     guest does not, so a guest that connects to the host does not wait for it.
 - Sets every vCPU register back, timer counters included, so the guest clock
   goes back too, and restores the interrupt controller. Every interrupt's
