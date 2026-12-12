@@ -923,11 +923,15 @@ impl Vmm {
 fn construct_kvm_mpidrs(vcpu_states: &[VcpuState]) -> Vec<u64> {
     vcpu_states
         .iter()
-        .map(|state| {
-            let cpu_affid = ((state.mpidr & 0xFF_0000_0000) >> 8) | (state.mpidr & 0xFF_FFFF);
-            cpu_affid << 32
-        })
+        .map(|state| kvm_mpidr(state.mpidr))
         .collect()
+}
+
+/// One vCPU's MPIDR in the KVM format above.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn kvm_mpidr(mpidr: u64) -> u64 {
+    let cpu_affid = ((mpidr & 0xFF_0000_0000) >> 8) | (mpidr & 0xFF_FFFF);
+    cpu_affid << 32
 }
 
 impl Drop for Vmm {

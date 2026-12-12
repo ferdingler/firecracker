@@ -742,7 +742,7 @@ impl Vmm {
         stats.dropped_frames = frames as u64;
         stats.closed_vsock_connections = conns as u64;
         #[cfg(target_arch = "aarch64")]
-        let mpidrs: Vec<u64> = rp.vcpus.iter().map(|v| v.mpidr).collect();
+        let mpidrs: Vec<u64> = rp.vcpus.iter().map(|v| crate::kvm_mpidr(v.mpidr)).collect();
         // A vCPU paused while its guest handled an arch timer interrupt
         // must be re-initialized: nothing else ends that interrupt.
         #[cfg(target_arch = "aarch64")]

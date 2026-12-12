@@ -11,8 +11,15 @@
 use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, kvm_device_attr};
+use vmm::builder::build_microvm_for_boot;
+use vmm::resources::VmResources;
 use vmm::rpc_interface::{RuntimeApiController, VmmAction};
+use vmm::seccomp::get_empty_filters;
 use vmm::test_utils::dirty_tracking_vmm;
+use vmm::test_utils::mock_resources::{MockBootSourceConfig, MockVmResources};
+use vmm::vmm_config::boot_source::BootSourceConfig;
+use vmm::vmm_config::instance_info::InstanceInfo;
+use vmm::vmm_config::machine_config::MachineConfig;
 use vmm::vmm_config::snapshot::{MarkParams, ResetParams};
 use vmm::{EventManager, FcExitCode, Vmm};
 
@@ -67,6 +74,85 @@ fn lpi_regs(vmm: &Arc<Mutex<Vmm>>) -> [u32; 5] {
         rd(vmm, GICR_PENDBASER),
         rd(vmm, GICR_PENDBASER + 4),
     ]
+}
+
+/// vCPU `cpu`'s 32-bit redistributor register at `offset` (KVM's attribute
+/// carries the vCPU's affinity in bits 63:32).
+fn rd_cpu(vmm: &Arc<Mutex<Vmm>>, cpu: u64, offset: u64) -> u32 {
+    let vmm = vmm.lock().unwrap();
+    let gic = vmm.vm.as_kvm().unwrap().get_irqchip();
+    let mut val = 0u32;
+    let attr = kvm_device_attr {
+        group: KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        attr: (cpu << 32) | offset,
+        addr: &mut val as *mut u32 as u64,
+        flags: 0,
+    };
+    // SAFETY: `val` is a valid 4-byte location for the attribute.
+    unsafe { gic.device_fd().get_device_attr(&mut attr.clone()).unwrap() };
+    val
+}
+
+fn wr_cpu(vmm: &Arc<Mutex<Vmm>>, cpu: u64, offset: u64, mut val: u32) {
+    let vmm = vmm.lock().unwrap();
+    let gic = vmm.vm.as_kvm().unwrap().get_irqchip();
+    let attr = kvm_device_attr {
+        group: KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+        attr: (cpu << 32) | offset,
+        addr: &mut val as *mut u32 as u64,
+        flags: 0,
+    };
+    gic.device_fd().set_device_attr(&attr).unwrap();
+}
+
+/// The reset restores every vCPU's redistributor, not only vCPU 0's: the
+/// GIC is addressed by the KVM form of each vCPU's MPIDR.
+#[test]
+fn test_reset_restores_every_redistributor() {
+    let mut event_manager = EventManager::new().unwrap();
+    let boot: BootSourceConfig = MockBootSourceConfig::new().with_default_boot_args().into();
+    let cfg = MachineConfig {
+        vcpu_count: 2,
+        track_dirty_pages: true,
+        ..MachineConfig::default()
+    };
+    let resources: VmResources = MockVmResources::new()
+        .with_boot_source(boot)
+        .with_vm_config(cfg)
+        .into();
+    let vmm = build_microvm_for_boot(
+        &InstanceInfo::default(),
+        &resources,
+        &mut event_manager,
+        &get_empty_filters(),
+    )
+    .unwrap();
+    act(&vmm, VmmAction::Pause);
+    act(&vmm, VmmAction::MarkResetPoint(MarkParams::default()));
+    let marked = [
+        rd_cpu(&vmm, 0, GICR_PENDBASER),
+        rd_cpu(&vmm, 1, GICR_PENDBASER),
+    ];
+
+    // After the mark, each vCPU's pending table moves (LPIs are off).
+    wr_cpu(&vmm, 0, GICR_PENDBASER, 0x8002_0000);
+    wr_cpu(&vmm, 1, GICR_PENDBASER, 0x8003_0000);
+    assert_ne!(
+        [
+            rd_cpu(&vmm, 0, GICR_PENDBASER),
+            rd_cpu(&vmm, 1, GICR_PENDBASER)
+        ],
+        marked,
+        "precondition"
+    );
+
+    act(&vmm, VmmAction::ResetToMark(ResetParams::default()));
+    let after = [
+        rd_cpu(&vmm, 0, GICR_PENDBASER),
+        rd_cpu(&vmm, 1, GICR_PENDBASER),
+    ];
+    vmm.lock().unwrap().stop(FcExitCode::Ok);
+    assert_eq!(after, marked, "GICR_PENDBASER of [vCPU 0, vCPU 1]");
 }
 
 #[test]
