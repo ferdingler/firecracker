@@ -108,25 +108,35 @@ fn test_resume_after_timed_out_pause_reads_its_own_reply() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(ENTERED.load(Ordering::SeqCst), "setup: stall did not run");
 
-    // Pause times out: vCPU 0 is stalled, its Pause stays in its inbox.
+    // Pause times out: vCPU 0 is stalled, its Pause stays in its inbox. The failed pause then
+    // resumes the vCPUs again, which times out on vCPU 0 too (its Resume also waits).
+    // vCPU 0 wakes inside that resume's wait and answers the Pause (late, dropped: it is not
+    // this request's) and then the Resume, so every vCPU runs again.
     let first = act(&vmm, VmmAction::Pause);
     assert!(first.is_err(), "setup: pause should time out ({first:?})");
     assert!(stalled_at.elapsed() >= RECV_TIMEOUT_SEC);
-    assert!(
-        stalled_at.elapsed() < Duration::from_secs(u64::from(STALL_SECS)),
-        "setup: stall already over"
-    );
+    // Let vCPU 0 finish both events.
+    std::thread::sleep(Duration::from_secs(1));
+    let after_pause = state(&vmm);
 
-    // Resume while vCPU 0 is still stalled. Nothing is in the outbox to discard. vCPU 0 wakes
-    // inside this Resume's wait and answers Pause (late) and then Resume.
+    // The next Pause and Resume each read their own reply, not a late one.
+    let pause = act(&vmm, VmmAction::Pause);
+    let paused = state(&vmm);
     let resume = act(&vmm, VmmAction::Resume);
     let after = state(&vmm);
-    // Let vCPU 0 finish both events before stopping the VM.
-    std::thread::sleep(Duration::from_secs(1));
     vmm.lock().unwrap().stop(FcExitCode::Ok);
+    assert_eq!(
+        after_pause,
+        VmState::Running,
+        "a failed pause must leave the recorded state Running (every vCPU runs again)"
+    );
+    assert!(
+        pause.is_ok() && paused == VmState::Paused,
+        "Pause after the late replies failed: {pause:?}, VM state {paused:?}"
+    );
     assert!(
         resume.is_ok() && after == VmState::Running,
-        "Resume failed although every vCPU resumed (it read the late Paused of the earlier \
-         Pause as its answer): {resume:?}, VM state {after:?}"
+        "Resume read a late reply of an earlier request as its answer: {resume:?}, VM state \
+         {after:?}"
     );
 }
