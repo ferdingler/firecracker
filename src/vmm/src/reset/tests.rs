@@ -45,6 +45,7 @@ struct Rig {
     dirs: [TempDir; 2],
     /// The queue of drive `a`, in `mem`.
     vq: &'static VirtQueue<'static>,
+    vq_b: &'static VirtQueue<'static>,
     mem: &'static GuestMemoryMmap,
     _event_manager: EventManager,
 }
@@ -201,6 +202,7 @@ fn rig_full(b_path: Option<&str>, with_vsock: bool) -> Rig {
         vmm,
         dirs,
         vq,
+        vq_b,
         mem,
         _event_manager: event_manager,
     }
@@ -590,5 +592,103 @@ fn test_failed_mark_publishes_nothing_to_guest() {
         used, 0,
         "the failed mark published a vsock TRANSPORT_RESET event (event payload {payload:#x}) \
          to the guest"
+    );
+}
+
+impl Rig {
+    /// The guest writes 4 KiB of `byte` at the start of drive `b`; the
+    /// device acknowledges it (status OK, used ring advanced).
+    fn write_b(&self, byte: u8) {
+        let (mem, vq) = (self.mem, self.vq_b);
+        let (header, status, data) = (HEADER + 0x8000, STATUS + 0x8000, DATA + 0x8000);
+        mem.write_obj(VIRTIO_BLK_T_OUT, GuestAddress(header))
+            .unwrap();
+        mem.write_obj(0u32, GuestAddress(header + 4)).unwrap();
+        mem.write_obj(0u64, GuestAddress(header + 8)).unwrap();
+        mem.write_obj(0xffu8, GuestAddress(status)).unwrap();
+        mem.write_slice(&[byte; 4096], GuestAddress(data)).unwrap();
+        vq.dtable[0].set(header, 16, VIRTQ_DESC_F_NEXT, 1);
+        vq.dtable[1].set(data, 4096, VIRTQ_DESC_F_NEXT, 2);
+        vq.dtable[2].set(status, 1, VIRTQ_DESC_F_WRITE, 0);
+        let idx = vq.avail.idx.get();
+        vq.avail.ring[usize::from(idx)].set(0);
+        vq.avail.idx.set(idx + 1);
+        self.vmm()
+            .device_manager
+            .for_each_writable_drive(|id, block| {
+                if id == "b" {
+                    block.process_virtio_queues().unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(vq.used.idx.get(), idx + 1, "write not completed");
+        assert_eq!(
+            u32::from(mem.read_obj::<u8>(GuestAddress(status)).unwrap()),
+            VIRTIO_BLK_S_OK
+        );
+    }
+}
+
+/// Unveil repro overlay-block-io-worker g3 (cex-3): a re-mark fails because
+/// the drive's overlay cannot be written into its backing file (the
+/// filesystem holding it is full: `ENOSPC`). The failure ends no
+/// mark (`reset_point` is None) but leaves the overlay holding the guest's
+/// acknowledged writes. `update_block_device_path` only refuses a drive that
+/// is in the mark, so a PATCH of `path_on_host` goes through and
+/// `update_file` drops the overlay: acknowledged writes that were never
+/// stored in the old image are discarded without an error. The PATCH must be
+/// refused (or the writes stored first) while such an overlay exists.
+#[test]
+fn test_patch_path_after_failed_remark_keeps_acked_writes() {
+    // Drive `b`'s file and overlay live on a small tmpfs directory.
+    let shm = std::path::PathBuf::from(format!("/dev/shm/obw-g3-{}", std::process::id()));
+    std::fs::create_dir_all(&shm).unwrap();
+    let b_img = shm.join("disk.img");
+    std::fs::File::create(&b_img)
+        .unwrap()
+        .set_len(DISK)
+        .unwrap();
+    let rig = rig_with(Some(b_img.to_str().unwrap()));
+    rig.vmm().mark_reset_point(&MarkParams::default()).unwrap();
+    rig.write_b(0xee);
+    assert!(
+        rig.overlays()[1].1.unwrap() > 0,
+        "the overlay holds the write"
+    );
+    // The filesystem fills up.
+    {
+        use std::io::Write;
+        let mut filler = std::fs::File::create(shm.join("filler")).unwrap();
+        for block in [1 << 20, 4096] {
+            let zeros = vec![0u8; block];
+            while filler.write_all(&zeros).is_ok() {}
+        }
+    }
+    // The re-mark cannot write the overlay into the backing file.
+    rig.vmm()
+        .mark_reset_point(&MarkParams::default())
+        .unwrap_err();
+    assert!(rig.vmm().reset_point.is_none());
+    let held = rig.overlays()[1].1;
+    assert!(
+        held.is_some_and(|b| b > 0),
+        "setup: the failed mark should leave drive b's overlay with its acked write: {held:?}"
+    );
+
+    let other = rig.path("a").with_file_name("other.img");
+    std::fs::File::create(&other)
+        .unwrap()
+        .set_len(DISK)
+        .unwrap();
+    let res = rig
+        .vmm()
+        .update_block_device_path("b", other.to_str().unwrap().to_string());
+    let after = rig.overlays()[1].1;
+    assert!(
+        res.is_err() || after.is_some_and(|b| b > 0),
+        "PATCH path_on_host of drive b succeeded and dropped its overlay: the guest's \
+         acknowledged write ({held:?} bytes in the overlay, never stored in the old image) \
+         is gone ({after:?})"
     );
 }

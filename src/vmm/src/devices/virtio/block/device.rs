@@ -52,6 +52,14 @@ impl Block {
         }
     }
 
+    /// Bytes written since an in-place reset mark, if the drive has an overlay.
+    pub fn overlay_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Virtio(b) => b.overlay_bytes(),
+            Self::VhostUser(_) => None,
+        }
+    }
+
     pub fn update_disk_image(&mut self, disk_image_path: String) -> Result<(), BlockError> {
         match self {
             Self::Virtio(b) => b

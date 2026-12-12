@@ -688,8 +688,17 @@ impl Vmm {
         }
         self.device_manager
             .with_virtio_device(drive_id, |block: &mut Block| {
-                block.update_disk_image(path_on_host)
-            })??;
+                // A failed re-mark can leave an overlay on a drive the reset
+                // point no longer lists: ask the drive. Changing the path
+                // would drop the guest's acknowledged writes in it.
+                if block.overlay_bytes().is_some() {
+                    return Ok(Err(VmmError::Reset(format!(
+                        "drive {drive_id} has an in-place reset overlay: its path_on_host \
+                         cannot change while it holds writes"
+                    ))));
+                }
+                block.update_disk_image(path_on_host).map(Ok)
+            })???;
 
         if let Some(enclave_vm) = self.vm.as_enclave() {
             // The host view is authoritative; an ioctl failure may leave the enclave mirror stale.
