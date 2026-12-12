@@ -437,7 +437,12 @@ impl AsyncFileEngine {
                 if let (Some(overlay), Some((offset, len, held))) =
                     (self.overlay.as_mut(), data.overlay_write.take())
                 {
-                    overlay.end_write(offset, len, &held, false);
+                    // Nothing was submitted: no write is left to copy up around.
+                    if let Err(err) = overlay.end_write(&self.file, offset, len, &held, false) {
+                        crate::logger::error!(
+                            "Overlay copy-up after a rejected write failed: {err}"
+                        );
+                    }
                 }
                 RequestError {
                     req: data.take_req(),
@@ -522,16 +527,15 @@ impl AsyncFileEngine {
         // A write into the overlay marks its chunks only if it wrote all its bytes.
         let wrote = cqe.result().ok();
         let overlay = self.overlay.as_mut();
+        let base = &self.file;
         Ok(Some(cqe.map_user_data(|mut wrapped| {
             if let (Some(overlay), Some((offset, len, held))) =
                 (overlay, wrapped.overlay_write.take())
             {
-                overlay.end_write(
-                    offset,
-                    len,
-                    &held,
-                    wrote.is_some_and(|n| u64::from(n) == len),
-                );
+                let ok = wrote.is_some_and(|n| u64::from(n) == len);
+                if let Err(err) = overlay.end_write(base, offset, len, &held, ok) {
+                    crate::logger::error!("Overlay copy-up after a write completed failed: {err}");
+                }
             }
             wrapped
         })))

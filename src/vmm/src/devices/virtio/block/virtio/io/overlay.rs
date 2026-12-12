@@ -45,6 +45,12 @@ pub struct Overlay {
     /// backing file; a write that covers one in part does not copy it up
     /// over the bytes in flight.
     pending: Vec<u64>,
+    /// Byte ranges of successful writes into chunks that were still
+    /// `pending` when the write ended, and so were not marked. A write that
+    /// covers a pending chunk in part skips its copy-up (`prepare_write`),
+    /// so when the last write holding the chunk ends, the rest of it is
+    /// copied up from the backing file (`end_write`).
+    deferred: Vec<(u64, u64)>,
 }
 
 /// An unnamed file in `dir`, or, where the filesystem has no `O_TMPFILE`, a
@@ -176,6 +182,7 @@ impl Overlay {
             dirty: vec![0; words],
             touched: Vec::new(),
             pending: Vec::new(),
+            deferred: Vec::new(),
         })
     }
 
@@ -225,6 +232,7 @@ impl Overlay {
             self.dirty[w] = 0;
         }
         self.touched.clear();
+        self.deferred.clear();
         bytes
     }
 
@@ -327,16 +335,73 @@ impl Overlay {
     }
 
     /// The write `begin_write` held `held` for has completed, with `ok`
-    /// whether it wrote all its bytes: mark what it wrote if it did.
-    pub fn end_write(&mut self, offset: u64, len: u64, held: &[u64], ok: bool) {
+    /// whether it wrote all its bytes. Once no write holds a chunk, mark it
+    /// if a write succeeded in it, first copying up from `base` the bytes
+    /// no successful write covered: a partial write that found the chunk
+    /// held by a whole-chunk write skipped the copy-up, and that write may
+    /// have failed.
+    pub fn end_write(
+        &mut self,
+        base: &File,
+        offset: u64,
+        len: u64,
+        held: &[u64],
+        ok: bool,
+    ) -> io::Result<()> {
         for chunk in held {
             if let Some(i) = self.pending.iter().position(|c| c == chunk) {
                 self.pending.swap_remove(i);
             }
         }
-        if ok {
-            self.mark_range(offset, len);
+        let end = offset + len;
+        let mut result = Ok(());
+        for &chunk in held {
+            let start = chunk * CHUNK;
+            let stop = (start + CHUNK).min(self.size);
+            if ok {
+                let (s, e) = (offset.max(start), end.min(stop));
+                if s < e {
+                    self.deferred.push((s, e - s));
+                }
+            }
+            if self.pending.contains(&chunk) {
+                continue;
+            }
+            if self.is_dirty(chunk) {
+                self.deferred.retain(|&(s, _)| s < start || s >= stop);
+                continue;
+            }
+            // The last holder: settle the chunk.
+            let mut ranges: Vec<(u64, u64)> = Vec::new();
+            self.deferred.retain(|&(s, l)| {
+                let inside = s >= start && s < stop;
+                if inside {
+                    ranges.push((s, l));
+                }
+                !inside
+            });
+            if ranges.is_empty() {
+                continue;
+            }
+            ranges.sort_unstable();
+            let mut pos = start;
+            for (s, l) in ranges {
+                if s > pos {
+                    result = result.and(copy_range(base, &self.file, pos, s - pos));
+                }
+                pos = pos.max(s + l);
+            }
+            if pos < stop {
+                result = result.and(copy_range(base, &self.file, pos, stop - pos));
+            }
+            // Marking a chunk not whole in the overlay would serve holes as
+            // data; if the copy failed (a full host disk) the chunk reads
+            // from the backing file, without the partial writes.
+            if result.is_ok() {
+                self.mark(chunk);
+            }
         }
+        result
     }
 
     /// After writing `len` bytes at `offset` into the overlay.
@@ -451,6 +516,32 @@ mod tests {
         (tmp, file)
     }
 
+    /// A partial write that skipped the copy-up of a chunk held by a
+    /// whole-chunk write that then failed leaves the chunk whole, with the
+    /// bytes the partial write did not cover from the backing file.
+    #[test]
+    fn test_end_write_copies_up_after_failed_whole_write() {
+        let (_tmp, base) = base();
+        let mut ov = Overlay::create(&dir(), SIZE).unwrap();
+        let held1 = ov.begin_write(CHUNK, CHUNK);
+        ov.prepare_write(&base, CHUNK + 512, 512).unwrap();
+        let held2 = ov.begin_write(CHUNK + 512, 512);
+        // The partial write lands in the overlay, then the whole one fails.
+        ov.file.write_all_at(&[0xdd; 1024], CHUNK).unwrap();
+        ov.file.write_all_at(&[0xee; 512], CHUNK + 512).unwrap();
+        ov.end_write(&base, CHUNK + 512, 512, &held2, true).unwrap();
+        assert!(!ov.is_dirty(1));
+        ov.end_write(&base, CHUNK, CHUNK, &held1, false).unwrap();
+        assert!(ov.is_dirty(1));
+        let mut got = vec![0; CHUNK as usize];
+        ov.file.read_exact_at(&mut got, CHUNK).unwrap();
+        let mut want = vec![0; CHUNK as usize];
+        base.read_exact_at(&mut want, CHUNK).unwrap();
+        want[512..1024].fill(0xee);
+        assert_eq!(got, want);
+        assert!(ov.pending.is_empty() && ov.deferred.is_empty());
+    }
+
     /// A whole-chunk write marks its chunks only when it succeeds, and a
     /// write that covers one in part meanwhile does not copy it up.
     #[test]
@@ -463,12 +554,12 @@ mod tests {
         assert!(!ov.is_dirty(1));
         ov.prepare_write(&base, CHUNK + 512, 512).unwrap();
         assert!(!ov.is_dirty(1));
-        ov.end_write(CHUNK, CHUNK, &held, false);
+        ov.end_write(&base, CHUNK, CHUNK, &held, false).unwrap();
         assert!(!ov.is_dirty(1));
         assert!(ov.pending.is_empty());
 
         let held = ov.begin_write(CHUNK, CHUNK);
-        ov.end_write(CHUNK, CHUNK, &held, true);
+        ov.end_write(&base, CHUNK, CHUNK, &held, true).unwrap();
         assert!(ov.is_dirty(1));
         assert!(ov.pending.is_empty());
     }
@@ -619,6 +710,7 @@ pub(crate) mod verification {
             dirty: vec![word],
             touched,
             pending: Vec::new(),
+            deferred: Vec::new(),
         }
     }
 
@@ -730,6 +822,7 @@ pub(crate) mod verification {
             // Room for every word, so marking never grows the vector.
             touched: Vec::with_capacity(8),
             pending: Vec::new(),
+            deferred: Vec::new(),
         };
         let offset: u64 = kani::any_where(|o| *o < size);
         let len: u64 = kani::any_where(|l| *l <= CHUNK + 1 && *l <= size - offset);
@@ -771,6 +864,7 @@ pub(crate) mod verification {
             dirty,
             touched,
             pending: Vec::new(),
+            deferred: Vec::new(),
         }
     }
 
