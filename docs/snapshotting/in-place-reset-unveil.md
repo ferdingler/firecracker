@@ -213,5 +213,11 @@ Low:
 - gdb: a gdb pause can consume an `Exited` reply; gdb resume ignores the
   incomplete-reset guard; gdb's cached paused flag goes stale after an API
   `Resume`; a timed-out gdb pause clears an API-paused vCPU's paused state.
-- `pause_vm` does not undo a pause that failed part way.
+  *Fixed:* gdb pauses and resumes a vCPU through the same code as the API
+  (`pause_vcpu`/`resume_vcpu` on the VM), keeping `Exited` codes, refusing a
+  resume while a reset is incomplete, and reading "paused" from the vCPU handle
+  only.
+- `pause_vm` does not undo a pause that failed part way. *Fixed:* it resumes the
+  vCPUs, as `resume_vm` re-pauses them.
 - The net reset restores neither the MMDS TCP stack nor the rate limiters.
+  *Fixed:* both go back to the mark.

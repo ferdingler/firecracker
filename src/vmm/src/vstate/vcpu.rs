@@ -680,6 +680,12 @@ impl VcpuHandle {
         self.paused
     }
 
+    /// Notes that the vCPU thread parked itself, without a `Pause` (a gdb debug exit).
+    #[cfg(feature = "gdb")]
+    pub fn mark_parked(&mut self) {
+        self.paused = true;
+    }
+
     /// Notes a reply that was read: a `Paused` answering the latest `Pause` or
     /// `Resume` sent makes the vCPU known paused.
     fn note_response(&mut self, seq: u64, response: &VcpuResponse) {

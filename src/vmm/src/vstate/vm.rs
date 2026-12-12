@@ -397,6 +397,61 @@ impl KvmVm {
         Ok(())
     }
 
+    /// Parks one vCPU like `pause_vcpus` does (the gdb target uses this), with the same
+    /// replies, `Exited` handling and paused bookkeeping. Does nothing if the vCPU is known
+    /// to be parked: sending `Pause` would clear that knowledge before the reply.
+    #[cfg(feature = "gdb")]
+    pub fn pause_vcpu(&self, index: usize) -> Result<(), crate::VmmError> {
+        self.command_vcpu(
+            index,
+            crate::VcpuEvent::Pause,
+            |response| matches!(response, crate::VcpuResponse::Paused),
+            true,
+        )
+    }
+
+    /// Resumes one vCPU like `resume_vcpus` does (the gdb target uses this). Does nothing
+    /// if the vCPU is not known to be parked.
+    #[cfg(feature = "gdb")]
+    pub fn resume_vcpu(&self, index: usize) -> Result<(), crate::VmmError> {
+        self.command_vcpu(
+            index,
+            crate::VcpuEvent::Resume,
+            |response| matches!(response, crate::VcpuResponse::Resumed),
+            false,
+        )
+    }
+
+    #[cfg(feature = "gdb")]
+    fn command_vcpu(
+        &self,
+        index: usize,
+        event: crate::VcpuEvent,
+        expected: fn(&crate::VcpuResponse) -> bool,
+        skip_if_paused: bool,
+    ) -> Result<(), crate::VmmError> {
+        let mut handles = self.vcpus_handles();
+        let handle = handles.get_mut(index).ok_or(crate::VmmError::VcpuMessage)?;
+        if handle.is_paused() == skip_if_paused {
+            return Ok(());
+        }
+        handle
+            .send_event(event)
+            .map_err(|_| crate::VmmError::VcpuMessage)?;
+        match self.collect_responses(std::slice::from_mut(handle)).pop() {
+            Some(Ok(response)) if expected(&response) => Ok(()),
+            _ => Err(crate::VmmError::VcpuMessage),
+        }
+    }
+
+    /// Notes that the vCPU parked itself (a gdb debug exit), so it counts as paused.
+    #[cfg(feature = "gdb")]
+    pub fn mark_vcpu_parked(&self, index: usize) {
+        if let Some(handle) = self.vcpus_handles().get_mut(index) {
+            handle.mark_parked();
+        }
+    }
+
     /// Sends a resume event to all vCPUs and waits for acknowledgement.
     pub fn resume_vcpus(&self) -> Result<(), crate::VmmError> {
         let mut handles = self.vcpus_handles();

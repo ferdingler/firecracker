@@ -39,13 +39,12 @@ use crate::arch::aarch64::vcpu::VcpuArchError as AarchVcpuError;
 use crate::logger::{error, info};
 use crate::utils::u64_to_usize;
 use crate::vstate::vcpu::VcpuSendEventError;
-use crate::{FcExitCode, VcpuEvent, VcpuResponse, Vmm};
+use crate::{FcExitCode, Vmm};
 
 #[derive(Debug, Default, Clone, Copy)]
 /// Stores the current state of a Vcpu with a copy of the Vcpu file descriptor
 struct VcpuState {
     single_step: bool,
-    paused: bool,
     has_resume_action: bool,
 }
 
@@ -172,9 +171,14 @@ impl FirecrackerTarget {
             let kvm_vm = vmm.vm.as_kvm().expect("GDB requires KVM");
             kvm_vm.vcpus_handles().len()
         };
-        let mut vcpu_state = vec![VcpuState::default(); vcpus_count];
+        let vcpu_state = vec![VcpuState::default(); vcpus_count];
         // By default vcpu 1 will be paused at the entry point
-        vcpu_state[0].paused = true;
+        vmm.lock()
+            .unwrap()
+            .vm
+            .as_kvm()
+            .expect("GDB requires KVM")
+            .mark_vcpu_parked(0);
 
         Self {
             vmm,
@@ -208,7 +212,7 @@ impl FirecrackerTarget {
         hw_breakpoints: &[GuestAddress],
     ) -> Result<(), GdbTargetError> {
         let state = &self.vcpu_state[vcpu_idx];
-        if !state.paused {
+        if !self.is_vcpu_paused(vcpu_idx) {
             info!("Attempted to update kvm debug on a non paused Vcpu");
             return Ok(());
         }
@@ -235,10 +239,24 @@ impl FirecrackerTarget {
         Ok(tid_to_vcpuid(self.get_paused_vcpu_id()?))
     }
 
+    /// Whether the Vcpu is parked. The Vcpu handle is the only record of this, shared with the
+    /// API pause and resume, so the two cannot disagree.
+    fn is_vcpu_paused(&self, vcpu_idx: usize) -> bool {
+        let vmm = self.vmm.lock().unwrap();
+        let kvm_vm = vmm.vm.as_kvm().expect("GDB requires KVM");
+        kvm_vm.vcpus_handles()[vcpu_idx].is_paused()
+    }
+
     /// Updates state to reference the currently paused Vcpu and store that the cpu is currently
     /// paused
     pub fn set_paused_vcpu(&mut self, tid: Tid) {
-        self.vcpu_state[tid_to_vcpuid(tid)].paused = true;
+        self.vmm
+            .lock()
+            .unwrap()
+            .vm
+            .as_kvm()
+            .expect("GDB requires KVM")
+            .mark_vcpu_parked(tid_to_vcpuid(tid));
         self.paused_vcpu = Some(tid);
     }
 
@@ -277,28 +295,14 @@ impl FirecrackerTarget {
             .stop(FcExitCode::Ok)
     }
 
-    /// Pauses the requested Vcpu
+    /// Pauses the requested Vcpu, as the API pause does (an `Exited` reply is kept for the exit
+    /// handler). Pausing an already paused Vcpu is not an error for GDB.
     pub fn pause_vcpu(&mut self, tid: Tid) -> Result<(), GdbTargetError> {
-        let vcpu_state = &mut self.vcpu_state[tid_to_vcpuid(tid)];
-
-        if vcpu_state.paused {
-            info!("Attempted to pause a vcpu already paused.");
-            // Pausing an already paused vcpu is not considered an error case from GDB
-            return Ok(());
-        }
-
         let vmm = self.vmm.lock()?;
         let kvm_vm = vmm.vm.as_kvm().expect("GDB requires KVM");
-        let mut handles = kvm_vm.vcpus_handles();
-        let cpu_handle = &mut handles[tid_to_vcpuid(tid)];
-
-        cpu_handle.send_event(VcpuEvent::Pause)?;
-        let _ = cpu_handle
-            .recv_response(crate::RECV_TIMEOUT_SEC)
-            .map_err(|_| GdbTargetError::VcuRequestError)?;
-
-        vcpu_state.paused = true;
-        Ok(())
+        kvm_vm
+            .pause_vcpu(tid_to_vcpuid(tid))
+            .map_err(|_| GdbTargetError::VcuRequestError)
     }
 
     /// A helper function to allow the event loop to inject this breakpoint back into the Vcpu
@@ -308,32 +312,19 @@ impl FirecrackerTarget {
         })
     }
 
-    /// Resumes the Vcpu, will return early if the Vcpu is already running
+    /// Resumes the Vcpu, will return early if the Vcpu is already running. Refused while an
+    /// in-place reset is incomplete, as the API resume is.
     pub fn resume_vcpu(&mut self, tid: Tid) -> Result<(), GdbTargetError> {
-        let vcpu_state = &mut self.vcpu_state[tid_to_vcpuid(tid)];
-
-        if !vcpu_state.paused {
-            info!("Attempted to resume a vcpu already running.");
-            // Resuming an already running Vcpu is not considered an error case from GDB
-            return Ok(());
-        }
-
         let vmm = self.vmm.lock()?;
-        let kvm_vm = vmm.vm.as_kvm().expect("GDB requires KVM");
-        let mut handles = kvm_vm.vcpus_handles();
-        let cpu_handle = &mut handles[tid_to_vcpuid(tid)];
-        cpu_handle.send_event(VcpuEvent::Resume)?;
-
-        let response = cpu_handle
-            .recv_response(crate::RECV_TIMEOUT_SEC)
-            .map_err(|_| GdbTargetError::VcuRequestError)?;
-        if let VcpuResponse::NotAllowed(message) = response {
-            error!("Response resume : {message}");
+        if vmm.reset_incomplete {
+            error!("Refusing to resume a vcpu: an in-place reset failed part way");
             return Err(GdbTargetError::VcuRequestError);
         }
-
-        vcpu_state.paused = false;
-        Ok(())
+        let kvm_vm = vmm.vm.as_kvm().expect("GDB requires KVM");
+        kvm_vm.resume_vcpu(tid_to_vcpuid(tid)).map_err(|err| {
+            error!("Response resume : {err}");
+            GdbTargetError::VcuRequestError
+        })
     }
 
     /// Identifies why the specific core was paused to be returned to GDB if None is returned this
