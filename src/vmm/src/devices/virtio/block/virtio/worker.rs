@@ -332,8 +332,11 @@ impl BlockWorker {
             _ => false,
         };
         if in_flight {
-            self.drain(false);
+            // If the drain fails the requests are still on the ring: refuse
+            // the update, rather than drop them with the old ring.
+            let drained = self.resources.disk.file_engine.drain(false);
             self.process_async_completion_queue();
+            drained.map_err(VirtioBlockError::FileEngine)?;
         }
         self.resources.disk.update(disk_image_path, read_only)?;
         Ok(self.resources.disk.nsectors)
