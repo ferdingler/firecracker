@@ -173,7 +173,9 @@ where
     /// have pending. Return `true` if the guest needs to be notified (respecting notification
     /// suppression).
     pub fn process_rx(&mut self) -> Result<bool, InvalidAvailIdx> {
-        if self.pending_event_ack {
+        // Gated until the guest has been told its connections are gone
+        // (`transport_reset_deferred`) and has acknowledged it.
+        if self.pending_event_ack || self.transport_reset_deferred {
             return Ok(false);
         }
 
@@ -292,7 +294,9 @@ where
         // suppressed by EVENT_IDX.
         queue.enable_notification();
 
+        // Published: the phase is "awaiting the guest's ack", no longer owed.
         self.pending_event_ack = true;
+        self.transport_reset_deferred = false;
 
         // NOTE: kick() will be called on resume and it will trigger the interrupt again. As calling
         // it multiple times should not cause any harm, it would be safer to call it here as well
@@ -494,7 +498,9 @@ where
     fn prepare_save(&mut self) {
         // Send Transport event to reset connections if device
         // is activated.
-        if self.is_activated() {
+        // An event the guest has not acknowledged is still the one to
+        // acknowledge: a second would need a second ack.
+        if self.is_activated() && !self.pending_event_ack {
             self.send_transport_reset_event().unwrap_or_else(|err| {
                 error!("Failed to send reset transport event: {:?}", err);
             });
