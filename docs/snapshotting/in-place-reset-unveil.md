@@ -162,62 +162,64 @@ failure leaked the mapping; it is now read first.
 A third run with the same settings found 20 more findings: 19 reproduced by a
 failing test and agent-confirmed (1 medium, 18 low; none high), in 18 root
 causes, and one in the model only (GICv2, which this host cannot create). Four
-come from the second round of fixes; the rest are older gaps on paths the
-earlier runs did not model (gdb, worker-thread drives, virtio-net). None is
-fixed yet.
+came from the second round of fixes; the rest were older gaps on paths the
+earlier runs did not model (gdb, worker-thread drives, virtio-net). All 19 are
+fixed, each with a regression test; GICv2 is not.
 
 Medium:
 
-- **A Diff snapshot after a Full snapshot and a reset omits pages the reset
-  reverted**: the reset puts back the mark's dirty base only, so pages a
-  post-mark snapshot already took and the reset changed again are not in the
-  next Diff. Fixed: the pages a reset rewrites join the dirty base.
+- **A Diff snapshot after a Full snapshot and a reset omitted pages the reset
+  reverted**: the reset put back the mark's dirty base only. *Fixed:* the pages
+  a reset rewrites join the dirty base.
 
-Low:
+Low, all fixed:
 
-- Snapshot output paths: only `mem_file_path` is compared with the marked memory
-  file, so `snapshot_path` or a `drive_outputs` path can name a marked drive's
-  backing file or the marked memory file. Fixed: all three paths are compared
-  with the memory file and every marked drive's backing file, by device and inode.
-- A mark that fails after saving the state has already sent the vsock transport
-  reset event (also found from the vCPU target); a second mark while that event
-  is unacknowledged sends another (ff85ff4d3); while the event is deferred, host
-  traffic still reaches the guest. Fixed: a mark does everything that can fail
-  before `save_state` (only `save_state` itself can still refuse it); a
-  published event ends the deferral and a second mark leaves an unacknowledged
-  event alone; host traffic waits while the event is owed.
-- A failed re-mark leaves the dropped mark's dirty accounting set. Fixed.
-- `Overlay::end_write` drops an acknowledged partial write when the gap copy-up
-  fails (0dfa48244).
-- `PATCH /drives` after a failed re-mark can still drop an overlay: the guard
-  asks the reset point, not the drive.
-- Worker-thread drives: a reset does not mark the pages drained reads wrote, and
-  a failed drain in a guest reset panics (the single-thread fixes were not
-  applied there).
-- A multi-queue disk update that fails part way leaves the queues on different
-  files.
-  traffic still reaches the guest.
-- A failed re-mark leaves the dropped mark's dirty accounting set.
-- **Fixed:** `Overlay::end_write` dropped an acknowledged partial write when the
-  gap copy-up failed (0dfa48244). Now the request that settles the chunk is
-  failed (EIO) instead of acknowledged, and the earlier writes' ranges are kept
-  until a later settling copies up and marks the chunk.
-- **Fixed:** `PATCH /drives` after a failed re-mark could still drop an overlay:
-  the guard asked the reset point; it now asks the drive.
-- **Fixed:** worker-thread drives: a reset did not mark the pages drained reads
-  wrote, and a failed drain in a guest reset panicked. Every worker now drains
-  with guest memory first, and a failure fails the reset, as for an inline drive.
-- **Fixed:** a multi-queue disk update that failed part way left the queues on
-  different files. Every queue now readies its new file (opened, checked, ring
-  built) first, and all switch only when every queue is ready.
-- gdb: a gdb pause can consume an `Exited` reply; gdb resume ignores the
-  incomplete-reset guard; gdb's cached paused flag goes stale after an API
-  `Resume`; a timed-out gdb pause clears an API-paused vCPU's paused state.
-  *Fixed:* gdb pauses and resumes a vCPU through the same code as the API
-  (`pause_vcpu`/`resume_vcpu` on the VM), keeping `Exited` codes, refusing a
-  resume while a reset is incomplete, and reading "paused" from the vCPU handle
-  only.
-- `pause_vm` does not undo a pause that failed part way. *Fixed:* it resumes the
+- Snapshot output paths: only `mem_file_path` was compared with the marked
+  memory file. Now `snapshot_path`, `mem_file_path` and every `drive_outputs`
+  path are compared, by device and inode, with the memory file and every marked
+  drive's backing file.
+- A mark that failed after saving the state had already sent the vsock transport
+  reset event: a mark now does everything that can fail before `save_state`. A
+  second mark while the event was unacknowledged sent another (ff85ff4d3): a
+  published event ends the deferral and an unacknowledged one is left alone.
+  While the event was deferred, host traffic reached the guest: it now waits.
+- A failed re-mark left the dropped mark's dirty accounting set.
+- `Overlay::end_write` dropped an acknowledged partial write when the gap
+  copy-up failed (0dfa48244): the request that settles the chunk now fails (EIO)
+  instead, and the earlier writes' ranges are kept until a later settling copies
+  up and marks the chunk.
+- `PATCH /drives` after a failed re-mark could still drop an overlay: the guard
+  now asks the drive, not the reset point.
+- Worker-thread drives: a reset did not mark the pages drained reads wrote, and
+  a failed drain in a guest reset panicked. Every worker now drains with guest
+  memory first, and a failure fails the reset, as for an inline drive.
+- A multi-queue disk update that failed part way left the queues on different
+  files: every queue now readies its new file first, and all switch together.
+- gdb: a gdb pause could consume an `Exited` reply, gdb resume ignored the
+  incomplete-reset guard, gdb's cached paused flag went stale after an API
+  `Resume`, and a timed-out gdb pause cleared an API-paused vCPU's paused state.
+  gdb now pauses and resumes vCPUs through the API's code and state.
+- `pause_vm` did not undo a pause that failed part way: it now resumes the
   vCPUs, as `resume_vm` re-pauses them.
-- The net reset restores neither the MMDS TCP stack nor the rate limiters.
-  *Fixed:* both go back to the mark.
+- The net reset restored neither the MMDS TCP stack nor the rate limiters: both
+  go back to the mark.
+
+## Testing added after the third run
+
+- **Failure points** (`utils::failpoint`, test builds only): every fallible step
+  of mark, reset, the drive overlay and drain paths, `PATCH /drives` and the
+  vCPU fan-outs can be made to fail. `test_failure_at_every_step` fails each
+  step of each scenario in turn and checks R7: nothing observable changed, or a
+  reset is flagged incomplete and `Resume` is refused, and a fresh mark or reset
+  then recovers. A mutation check (removing `pause_vm`'s undo) makes it fail.
+- **Exhaustive reset functions**: every device reset (`reset_to_state` of block,
+  its worker and resources, net, vsock and the MMIO transport, the rate limiter,
+  the vsock muxer, the overlay) destructures its struct without `..`, so a new
+  field does not compile until the reset says what it does with it. This found
+  one more defect: the net reset kept the RX buffer size and tap offloads
+  derived from the features at activation (*fixed*: recomputed from the restored
+  features).
+- **Known residual** the failure points found: a mark whose vCPU state read
+  fails inside `save_state`, after the devices were saved, has already sent the
+  vsock event. The mark checks the vCPUs can be read beforehand, so this needs a
+  failure between that check and the read.
