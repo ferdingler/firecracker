@@ -29,8 +29,8 @@ Both requests need the microVM to be paused, except a reset with
   reset succeeds or the microVM is marked again. An unwritable
   `dirty_bitmap_path` is a refusal before anything changes. A mark that fails after its checks leaves no mark and
   no overlay.
-- While a drive is marked, `PATCH /drives/{id}` with a new `path_on_host` is
-  refused.
+- While a drive has an overlay (it is marked, or a failed re-mark left one),
+  `PATCH /drives/{id}` with a new `path_on_host` is refused.
 - A mark is refused while the guest is handling an arch timer interrupt on any
   vCPU (the error says so): KVM does not let Firecracker set that interrupt's
   active state back, so such a mark could not be restored. Resume the microVM
@@ -175,7 +175,9 @@ it grows to the most the guest wrote in one cycle and stays there.
   so a failed write leaves them reading the backing file. A partial write to a
   chunk an earlier whole-chunk write still holds skips the copy-up; when the last
   write holding the chunk ends, the bytes no successful write covered are copied
-  up first.
+  up first. If that copy-up fails, the write that settled the chunk fails (EIO)
+  rather than being acknowledged, and the chunk stays unmarked; the earlier
+  writes' ranges are kept for the next settling.
 - A discard punches a hole in the overlay (or writes zeros where holes cannot be
   punched); the backing file is untouched.
 - A flush syncs the overlay. If Firecracker stops while marked, the backing file

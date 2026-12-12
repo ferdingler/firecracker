@@ -10,12 +10,20 @@ use std::fmt::Debug;
 use std::fs::File;
 use std::path::Path;
 
-pub use self::async_io::{AsyncFileEngine, AsyncIoError};
+pub use self::async_io::{AsyncFileEngine, AsyncIoError, PreparedAsyncFile};
 pub use self::format::{DiskImageFormat, VmdkFileEngine, VmdkIoError};
 pub use self::sync_io::{SyncFileEngine, SyncIoError};
 use crate::devices::virtio::block::virtio::PendingRequest;
 use crate::devices::virtio::block::virtio::device::FileEngineType;
 use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
+
+/// A new backing file made ready for an engine to switch to.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum PreparedFile {
+    Sync(File),
+    Async(PreparedAsyncFile),
+}
 
 #[derive(Debug)]
 pub struct RequestOk {
@@ -83,15 +91,31 @@ impl FileEngine {
     }
 
     pub fn update_file_path(&mut self, file: File) -> Result<(), BlockIoError> {
-        match self {
-            FileEngine::Async(engine) => engine.update_file(file).map_err(BlockIoError::Async)?,
-            FileEngine::Sync(engine) => engine.update_file(file),
-            FileEngine::Vmdk(_) => {
-                return Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation));
-            }
-        };
-
+        let prepared = self.prepare_file_path(file)?;
+        self.commit_file_path(prepared);
         Ok(())
+    }
+
+    /// The part of `update_file_path` that can fail.
+    pub fn prepare_file_path(&self, file: File) -> Result<PreparedFile, BlockIoError> {
+        match self {
+            FileEngine::Async(engine) => engine
+                .prepare_file(file)
+                .map(PreparedFile::Async)
+                .map_err(BlockIoError::Async),
+            FileEngine::Sync(_) => Ok(PreparedFile::Sync(file)),
+            FileEngine::Vmdk(_) => Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation)),
+        }
+    }
+
+    /// Switch to a file `prepare_file_path` made ready, on the engine it
+    /// was prepared for. Cannot fail.
+    pub fn commit_file_path(&mut self, prepared: PreparedFile) {
+        match (self, prepared) {
+            (FileEngine::Async(engine), PreparedFile::Async(p)) => engine.commit_file(p),
+            (FileEngine::Sync(engine), PreparedFile::Sync(file)) => engine.update_file(file),
+            _ => unreachable!("prepared file is for another engine"),
+        }
     }
 
     pub fn file(&self) -> &File {

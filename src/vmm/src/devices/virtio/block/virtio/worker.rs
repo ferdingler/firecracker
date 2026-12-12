@@ -10,7 +10,7 @@ use event_manager::{EventOps, Events, MutEventSubscriber, SubscriberOps};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
 
-use super::device::BlockResources;
+use super::device::{BlockResources, PreparedDisk};
 use super::io::{BlockIoError, FileEngine, async_io};
 use super::metrics::BlockDeviceMetrics;
 use super::{FinishedRequest, IoErr, ProcessingResult, Request, VirtioBlockError};
@@ -39,6 +39,8 @@ pub(crate) struct BlockWorker {
 #[derive(Debug)]
 struct ThreadedWorker {
     state: WorkerState,
+    /// A new image readied by `PrepareDiskImage`, until `FinishDiskImage`.
+    prepared: Option<PreparedDisk>,
     control_evt: EventFd,
     from_vmm: Receiver<ControlMsg>,
     to_vmm: Sender<ControlResponse>,
@@ -57,7 +59,9 @@ enum WorkerState {
 #[allow(clippy::large_enum_variant)]
 enum ControlMsg {
     Start(BlockWorker),
-    UpdateDiskImage { path: String, read_only: bool },
+    PrepareDiskImage { path: String, read_only: bool },
+    FinishDiskImage { commit: bool },
+    DrainForReset,
     Reset,
     Pause(FlushMode),
     GetQueueState,
@@ -70,6 +74,7 @@ enum ControlMsg {
 #[derive(Debug)]
 enum ControlResponse {
     DiskUpdated(Result<u64, VirtioBlockError>), // returns nsectors on success
+    Drained(Result<(), BlockIoError>),
     Reset(BlockResources),
     Paused,
     QueueState(QueueState),
@@ -325,6 +330,17 @@ impl BlockWorker {
         disk_image_path: String,
         read_only: bool,
     ) -> Result<u64, VirtioBlockError> {
+        let prepared = self.prepare_disk_image(disk_image_path, read_only)?;
+        Ok(self.commit_disk_image(prepared))
+    }
+
+    /// The part of `update_disk_image` that can fail: finish what is in
+    /// flight and ready the new file, leaving the worker on the old one.
+    pub fn prepare_disk_image(
+        &mut self,
+        disk_image_path: String,
+        read_only: bool,
+    ) -> Result<PreparedDisk, VirtioBlockError> {
         // The new ring would never complete what the old one has in flight:
         // finish it into the used ring first, as for a snapshot.
         let in_flight = match &self.resources.disk.file_engine {
@@ -338,8 +354,16 @@ impl BlockWorker {
             self.process_async_completion_queue();
             drained.map_err(VirtioBlockError::FileEngine)?;
         }
-        self.resources.disk.update(disk_image_path, read_only)?;
-        Ok(self.resources.disk.nsectors)
+        self.resources
+            .disk
+            .prepare_update(disk_image_path, read_only)
+    }
+
+    /// Switch to the file `prepare_disk_image` readied; returns the new
+    /// sector count.
+    pub fn commit_disk_image(&mut self, prepared: PreparedDisk) -> u64 {
+        self.resources.disk.commit_update(prepared);
+        self.resources.disk.nsectors
     }
 }
 
@@ -406,6 +430,15 @@ impl WorkerHandle {
         self.request(ControlMsg::Start(worker));
     }
 
+    /// Wait for the I/O in flight and mark the guest memory reads wrote as
+    /// dirty, leaving the worker running.
+    pub(crate) fn drain_for_reset(&self) -> Result<(), BlockIoError> {
+        match self.request_response(ControlMsg::DrainForReset) {
+            ControlResponse::Drained(result) => result,
+            response => panic!("Unexpected block worker drain response: {response:?}"),
+        }
+    }
+
     /// Stop processing and return the data-path resources to the VMM thread.
     /// The caller must reset the returned resources before reuse.
     pub(crate) fn reset(&self) -> BlockResources {
@@ -415,18 +448,27 @@ impl WorkerHandle {
         }
     }
 
-    /// Replace the worker's backing file and return its new sector count.
-    pub(crate) fn update_disk_image(
+    /// Ready a new backing file in the worker, which keeps the old one until
+    /// `finish_disk_image(true)`. Returns the new sector count.
+    pub(crate) fn prepare_disk_image(
         &self,
         disk_image_path: String,
         read_only: bool,
     ) -> Result<u64, VirtioBlockError> {
-        let msg = ControlMsg::UpdateDiskImage {
+        let msg = ControlMsg::PrepareDiskImage {
             path: disk_image_path,
             read_only,
         };
         match self.request_response(msg) {
             ControlResponse::DiskUpdated(result) => result,
+            response => panic!("Unexpected block worker disk update response: {response:?}"),
+        }
+    }
+
+    /// Switch to the file `prepare_disk_image` readied (`commit`), or drop it.
+    pub(crate) fn finish_disk_image(&self, commit: bool) {
+        match self.request_response(ControlMsg::FinishDiskImage { commit }) {
+            ControlResponse::DiskUpdated(_) => {}
             response => panic!("Unexpected block worker disk update response: {response:?}"),
         }
     }
@@ -535,13 +577,15 @@ impl ThreadedWorker {
         while let Ok(msg) = self.from_vmm.try_recv() {
             match msg {
                 ControlMsg::Start(worker) => self.start_worker(worker, ops),
-                ControlMsg::UpdateDiskImage { path, read_only } => {
-                    self.update_disk_image(path, read_only)
+                ControlMsg::PrepareDiskImage { path, read_only } => {
+                    self.prepare_disk_image(path, read_only)
                 }
+                ControlMsg::FinishDiskImage { commit } => self.finish_disk_image(commit),
                 ControlMsg::Pause(flush_mode) => self.pause_worker(flush_mode, ops),
                 ControlMsg::GetQueueState => self.send_queue_state(),
                 ControlMsg::CommitDirty => self.commit_dirty(),
                 ControlMsg::Kick { resume } => self.kick_worker(resume, ops),
+                ControlMsg::DrainForReset => self.drain_for_reset(),
                 ControlMsg::Reset => self.reset_worker(ops),
                 ControlMsg::Finish(flush_mode) => self.finish_worker(flush_mode, ops),
             }
@@ -570,10 +614,10 @@ impl ThreadedWorker {
             .expect("Failed to send block worker response");
     }
 
-    fn update_disk_image(&mut self, path: String, read_only: bool) {
+    fn prepare_disk_image(&mut self, path: String, read_only: bool) {
         let result = match &mut self.state {
             WorkerState::Running(worker) | WorkerState::Paused(worker) => {
-                worker.update_disk_image(path, read_only)
+                worker.prepare_disk_image(path, read_only)
             }
             WorkerState::Parked => panic!("Disk image update requested while worker is parked"),
             WorkerState::Finished => {
@@ -581,7 +625,41 @@ impl ThreadedWorker {
             }
         };
 
-        self.reply(ControlResponse::DiskUpdated(result));
+        let reply = result.map(|prepared| {
+            let nsectors = prepared.nsectors();
+            self.prepared = Some(prepared);
+            nsectors
+        });
+        self.reply(ControlResponse::DiskUpdated(reply));
+    }
+
+    /// Switch to the image `prepare_disk_image` readied, or drop it.
+    fn finish_disk_image(&mut self, commit: bool) {
+        let prepared = self.prepared.take();
+        let nsectors = match (&mut self.state, prepared, commit) {
+            (WorkerState::Running(worker) | WorkerState::Paused(worker), Some(p), true) => {
+                worker.commit_disk_image(p)
+            }
+            (WorkerState::Running(worker) | WorkerState::Paused(worker), _, _) => {
+                worker.resources.disk.nsectors
+            }
+            _ => panic!("Disk image update finished while worker is not active"),
+        };
+        self.reply(ControlResponse::DiskUpdated(Ok(nsectors)));
+    }
+
+    /// Wait for the I/O in flight, marking the guest memory reads wrote as
+    /// dirty. The worker stays as it was.
+    fn drain_for_reset(&mut self) {
+        let result = match &mut self.state {
+            WorkerState::Running(worker) | WorkerState::Paused(worker) => worker
+                .resources
+                .disk
+                .file_engine
+                .drain_for_reset(&worker.active_state.mem),
+            _ => panic!("Drain for reset requested while block worker is not active"),
+        };
+        self.reply(ControlResponse::Drained(result));
     }
 
     fn reset_worker(&mut self, ops: &mut EventOps) {
@@ -597,6 +675,17 @@ impl ThreadedWorker {
             }
         };
 
+        // The VMM drained every worker before resetting any (so a failure
+        // could be reported); this catches a request that arrived since.
+        let mut worker = worker;
+        if let Err(err) = worker
+            .resources
+            .disk
+            .file_engine
+            .drain_for_reset(&worker.active_state.mem)
+        {
+            error!("Failed to wait for block I/O in flight at reset: {err:?}");
+        }
         drop(worker.active_state);
         self.reply(ControlResponse::Reset(worker.resources));
     }
@@ -699,6 +788,7 @@ fn run_worker_loop(
 ) {
     let worker = Arc::new(Mutex::new(ThreadedWorker {
         state: WorkerState::Parked,
+        prepared: None,
         control_evt,
         from_vmm,
         to_vmm,
@@ -898,6 +988,6 @@ mod tests {
         )
         .unwrap();
 
-        worker.update_disk_image(String::new(), false).unwrap();
+        worker.prepare_disk_image(String::new(), false).unwrap();
     }
 }

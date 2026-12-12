@@ -83,7 +83,7 @@ nothing; in particular a refused mark keeps an earlier one.
 A reset is also refused, changing nothing, when a drive or device is not as the
 mark left it: a writable drive not marked or without its overlay, a backing file
 other than the marked one, a device the guest reset since the mark. While a
-drive is marked, a new `path_on_host` for it is refused.
+drive has an overlay, a new `path_on_host` for it is refused.
 
 A mark that fails after these checks (a system call failing) leaves no mark and
 no overlay. A reset that fails part way leaves the microVM paused, partly reset:

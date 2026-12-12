@@ -196,6 +196,20 @@ Low:
   applied there).
 - A multi-queue disk update that fails part way leaves the queues on different
   files.
+  traffic still reaches the guest.
+- A failed re-mark leaves the dropped mark's dirty accounting set.
+- **Fixed:** `Overlay::end_write` dropped an acknowledged partial write when the
+  gap copy-up failed (0dfa48244). Now the request that settles the chunk is
+  failed (EIO) instead of acknowledged, and the earlier writes' ranges are kept
+  until a later settling copies up and marks the chunk.
+- **Fixed:** `PATCH /drives` after a failed re-mark could still drop an overlay:
+  the guard asked the reset point; it now asks the drive.
+- **Fixed:** worker-thread drives: a reset did not mark the pages drained reads
+  wrote, and a failed drain in a guest reset panicked. Every worker now drains
+  with guest memory first, and a failure fails the reset, as for an inline drive.
+- **Fixed:** a multi-queue disk update that failed part way left the queues on
+  different files. Every queue now readies its new file (opened, checked, ring
+  built) first, and all switch only when every queue is ready.
 - gdb: a gdb pause can consume an `Exited` reply; gdb resume ignores the
   incomplete-reset guard; gdb's cached paused flag goes stale after an API
   `Resume`; a timed-out gdb pause clears an API-paused vCPU's paused state.

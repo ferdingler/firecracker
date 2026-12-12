@@ -21,7 +21,7 @@ use vm_memory::ByteValued;
 use vmm_sys_util::eventfd::EventFd;
 
 pub use super::io::DiskImageFormat;
-use super::io::{self as block_io, FileEngine};
+use super::io::{self as block_io, FileEngine, PreparedFile};
 use super::worker::{BlockWorker, FlushMode, WorkerHandle};
 use super::{
     BLOCK_QUEUE_SIZE, DEFAULT_BLOCK_NUM_QUEUES, MAX_DISCARD_SECTORS, SECTOR_SHIFT, SECTOR_SIZE,
@@ -64,6 +64,27 @@ pub struct DiskProperties {
     pub file_engine: FileEngine,
     pub nsectors: u64,
     pub image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
+}
+
+/// A new image for a drive, opened and checked, not yet switched to.
+#[derive(Debug)]
+pub struct PreparedDisk {
+    engine: PreparedEngine,
+    nsectors: u64,
+    image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
+}
+
+#[derive(Debug)]
+enum PreparedEngine {
+    File(PreparedFile),
+    Rebuilt(FileEngine),
+}
+
+impl PreparedDisk {
+    /// The sector count of the new image.
+    pub fn nsectors(&self) -> u64 {
+        self.nsectors
+    }
 }
 
 impl DiskProperties {
@@ -168,6 +189,17 @@ impl DiskProperties {
         disk_image_path: String,
         is_disk_read_only: bool,
     ) -> Result<(), VirtioBlockError> {
+        let prepared = self.prepare_update(disk_image_path, is_disk_read_only)?;
+        self.commit_update(prepared);
+        Ok(())
+    }
+
+    /// Everything of `update` that can fail, without changing `self`.
+    pub fn prepare_update(
+        &self,
+        disk_image_path: String,
+        is_disk_read_only: bool,
+    ) -> Result<PreparedDisk, VirtioBlockError> {
         let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
         let image_id = Self::build_disk_image_id(&disk_image);
 
@@ -176,12 +208,13 @@ impl DiskProperties {
         // and its extents), and their size comes from that state rather than from the
         // size of the descriptor file, so the engine has to be rebuilt instead.
         let image_format = DiskImageFormat::from(&self.file_engine);
-        let disk_size = if image_format == DiskImageFormat::Raw {
+        let (engine, disk_size) = if image_format == DiskImageFormat::Raw {
             let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
-            self.file_engine
-                .update_file_path(disk_image)
+            let file = self
+                .file_engine
+                .prepare_file_path(disk_image)
                 .map_err(VirtioBlockError::FileEngine)?;
-            disk_size
+            (PreparedEngine::File(file), disk_size)
         } else {
             let (file_engine, disk_size) = Self::from_disk_image(
                 &disk_image_path,
@@ -190,14 +223,24 @@ impl DiskProperties {
                 self.file_engine_type(),
                 image_format,
             )?;
-            self.file_engine = file_engine;
-            disk_size
+            (PreparedEngine::Rebuilt(file_engine), disk_size)
         };
 
-        self.image_id = image_id;
-        self.nsectors = disk_size >> SECTOR_SHIFT;
+        Ok(PreparedDisk {
+            engine,
+            nsectors: disk_size >> SECTOR_SHIFT,
+            image_id,
+        })
+    }
 
-        Ok(())
+    /// Switch to what `prepare_update` made ready. Cannot fail.
+    pub fn commit_update(&mut self, prepared: PreparedDisk) {
+        match prepared.engine {
+            PreparedEngine::File(file) => self.file_engine.commit_file_path(file),
+            PreparedEngine::Rebuilt(file_engine) => self.file_engine = file_engine,
+        }
+        self.image_id = prepared.image_id;
+        self.nsectors = prepared.nsectors;
     }
 
     fn build_device_id(disk_file: &File) -> Result<String, VirtioBlockError> {
@@ -515,14 +558,13 @@ impl BlockResources {
     /// Drain pending I/O and clear engine throttling
     fn reset(&mut self) {
         // The guest may reuse its buffers once the reset completes, so wait for every operation
-        // still in flight. The wait retries EINTR; any other error leaves the engine in an unknown
-        // state, so stop rather than complete the reset with operations in flight.
+        // still in flight. `_reset` has already waited, and failed the reset if that failed, so
+        // nothing is left in flight here; a failure now is logged, not fatal to the VMM.
         // TODO: decide whether the wait should be bounded.
         // https://github.com/firecracker-microvm/firecracker/issues/6281
-        self.disk
-            .file_engine
-            .drain(true)
-            .expect("Failed to reset block IO engine");
+        if let Err(err) = self.disk.file_engine.drain(true) {
+            error!("Failed to reset block IO engine: {err:?}");
+        }
         self.is_io_engine_throttled = false;
     }
 }
@@ -735,28 +777,42 @@ impl VirtioBlock {
         let config_path = disk_image_path.clone();
         let read_only = self.config.is_read_only;
         let nsectors = match &mut self.state {
+            // Every queue readies its new file first and switches only when
+            // all are ready, so a failure leaves all queues on the old image.
             BlockRuntimeState::Configuring(resources, _) => {
-                let (last, rest) = resources
-                    .split_last_mut()
-                    .expect("block device must have at least one queue");
-                for resource in rest {
-                    resource.disk.update(disk_image_path.clone(), read_only)?;
+                let prepared = resources
+                    .iter()
+                    .map(|r| r.disk.prepare_update(disk_image_path.clone(), read_only))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (resource, prepared) in resources.iter_mut().zip(prepared) {
+                    resource.disk.commit_update(prepared);
                 }
-                last.disk.update(disk_image_path, read_only)?;
-                last.disk.nsectors
+                resources
+                    .last()
+                    .expect("block device must have a queue")
+                    .disk
+                    .nsectors
             }
             BlockRuntimeState::Inline(worker) => {
                 worker.update_disk_image(disk_image_path, read_only)?
             }
             BlockRuntimeState::Threaded(active) => {
-                let (last, rest) = active
-                    .worker_handles
-                    .split_last()
-                    .expect("threaded block device must have at least one worker");
-                for handle in rest {
-                    handle.update_disk_image(disk_image_path.clone(), read_only)?;
+                let mut nsectors = 0;
+                for (i, handle) in active.worker_handles.iter().enumerate() {
+                    match handle.prepare_disk_image(disk_image_path.clone(), read_only) {
+                        Ok(n) => nsectors = n,
+                        Err(err) => {
+                            for done in &active.worker_handles[..i] {
+                                done.finish_disk_image(false);
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
-                last.update_disk_image(disk_image_path, read_only)?
+                for handle in &active.worker_handles {
+                    handle.finish_disk_image(true);
+                }
+                nsectors
             }
             BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
         };
@@ -1047,6 +1103,16 @@ impl VirtioDevice for VirtioBlock {
                     active.queue_configs.len(),
                     "active block queues must have one worker each"
                 );
+                // Wait for the I/O in flight in every worker before resetting
+                // any, so a failure leaves the device as it was, as for an
+                // inline drive.
+                for handle in &active.worker_handles {
+                    if let Err(err) = handle.drain_for_reset() {
+                        error!("Failed to wait for block I/O in flight at reset: {err:?}");
+                        self.state = BlockRuntimeState::Threaded(active);
+                        return false;
+                    }
+                }
                 let resources = active
                     .worker_handles
                     .iter()
@@ -2545,6 +2611,50 @@ mod tests {
                 assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
             }
         }
+    }
+
+    /// Unveil overlay-block-io-worker-bug5: a failure on a later queue must
+    /// leave every queue on the old image. The image is named through queue
+    /// 0's own fd, which queue 0's update would close, so queue 1's open of
+    /// the same path fails.
+    #[test]
+    fn test_update_disk_image_failure_on_second_queue_changes_nothing() {
+        use std::os::fd::AsRawFd;
+
+        let disk = TempFile::new().unwrap();
+        disk.as_file().set_len(64 * 1024).unwrap();
+        let mut config = crate::devices::virtio::block::virtio::test_utils::default_config(
+            disk.as_path().to_str().unwrap().to_string(),
+            FileEngineType::Sync,
+        );
+        config.num_queues = std::num::NonZeroU16::new(2);
+        let mut block = VirtioBlock::new(config).unwrap();
+        let fds = |b: &VirtioBlock| {
+            b.resources()
+                .iter()
+                .map(|r| r.disk.file_engine.file().as_raw_fd())
+                .collect::<Vec<_>>()
+        };
+        let before = fds(&block);
+        let old_path = block.config().path_on_host;
+
+        let path = format!("/proc/self/fd/{}", before[0]);
+        block.update_disk_image(path).unwrap();
+        // Before the fix queue 0 switched and closed its old fd, so queue 1's
+        // open of the path failed with the queues split. Now every queue
+        // opens the file first, and then all switch.
+        assert_ne!(fds(&block)[0], before[0]);
+        assert_ne!(fds(&block)[1], before[1]);
+
+        // A failing update changes no queue and not the config.
+        let after = fds(&block);
+        let path_before = block.config().path_on_host;
+        assert_ne!(path_before, old_path);
+        block
+            .update_disk_image("/nonexistent/obw-bug5".to_string())
+            .unwrap_err();
+        assert_eq!(fds(&block), after);
+        assert_eq!(block.config().path_on_host, path_before);
     }
 
     #[test]

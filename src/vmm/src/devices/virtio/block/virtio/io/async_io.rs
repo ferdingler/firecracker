@@ -49,6 +49,13 @@ const BASE_FD: u32 = 0;
 /// Registered file slot of the overlay, while there is one.
 const OVERLAY_FD: u32 = 1;
 
+/// A new backing file with its ring, ready to switch to.
+#[derive(Debug)]
+pub struct PreparedAsyncFile {
+    file: File,
+    ring: IoUring<WrappedRequest>,
+}
+
 #[derive(Debug)]
 pub struct AsyncFileEngine {
     file: File,
@@ -215,13 +222,23 @@ impl AsyncFileEngine {
     /// Update the backing file. An overlay over the old file is dropped
     /// with its writes: they belong to a different drive.
     pub fn update_file(&mut self, file: File) -> Result<(), AsyncIoError> {
+        let prepared = self.prepare_file(file)?;
+        self.commit_file(prepared);
+        Ok(())
+    }
+
+    /// The part of `update_file` that can fail: the ring for `file`.
+    pub fn prepare_file(&self, file: File) -> Result<PreparedAsyncFile, AsyncIoError> {
         let ring = Self::new_ring(vec![&file], self.completion_evt.as_raw_fd())
             .map_err(AsyncIoError::IoUring)?;
+        Ok(PreparedAsyncFile { file, ring })
+    }
 
-        self.file = file;
-        self.ring = ring;
+    /// Switch to a file `prepare_file` made ready. Cannot fail.
+    pub fn commit_file(&mut self, prepared: PreparedAsyncFile) {
+        self.file = prepared.file;
+        self.ring = prepared.ring;
         self.overlay = None;
-        Ok(())
     }
 
     pub fn file(&self) -> &File {
@@ -528,17 +545,25 @@ impl AsyncFileEngine {
         let wrote = cqe.result().ok();
         let overlay = self.overlay.as_mut();
         let base = &self.file;
-        Ok(Some(cqe.map_user_data(|mut wrapped| {
+        let mut copy_failed = false;
+        let cqe = cqe.map_user_data(|mut wrapped| {
             if let (Some(overlay), Some((offset, len, held))) =
                 (overlay, wrapped.overlay_write.take())
             {
                 let ok = wrote.is_some_and(|n| u64::from(n) == len);
                 if let Err(err) = overlay.end_write(base, offset, len, &held, ok) {
                     crate::logger::error!("Overlay copy-up after a write completed failed: {err}");
+                    // The chunk could not be marked, so this write would read
+                    // back from the backing file: do not acknowledge it.
+                    copy_failed = ok;
                 }
             }
             wrapped
-        })))
+        });
+        if copy_failed {
+            return Ok(Some(Cqe::new(-libc::EIO, cqe.user_data())));
+        }
+        Ok(Some(cqe))
     }
 
     /// Read the completion eventfd, so it holds no count for a completion

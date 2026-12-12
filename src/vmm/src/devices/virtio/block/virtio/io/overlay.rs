@@ -371,34 +371,40 @@ impl Overlay {
                 self.deferred.retain(|&(s, _)| s < start || s >= stop);
                 continue;
             }
-            // The last holder: settle the chunk.
-            let mut ranges: Vec<(u64, u64)> = Vec::new();
-            self.deferred.retain(|&(s, l)| {
-                let inside = s >= start && s < stop;
-                if inside {
-                    ranges.push((s, l));
-                }
-                !inside
-            });
+            // The last holder: settle the chunk. The ranges stay in
+            // `deferred` until the chunk is marked, so a failed copy leaves
+            // them for the next settling to retry.
+            let mut ranges: Vec<(u64, u64)> = self
+                .deferred
+                .iter()
+                .copied()
+                .filter(|&(s, _)| s >= start && s < stop)
+                .collect();
             if ranges.is_empty() {
                 continue;
             }
             ranges.sort_unstable();
+            let mut copied = Ok(());
             let mut pos = start;
             for (s, l) in ranges {
                 if s > pos {
-                    result = result.and_then(|()| copy_range(base, &self.file, pos, s - pos));
+                    copied = copied.and_then(|()| copy_range(base, &self.file, pos, s - pos));
                 }
                 pos = pos.max(s + l);
             }
             if pos < stop {
-                result = result.and_then(|()| copy_range(base, &self.file, pos, stop - pos));
+                copied = copied.and_then(|()| copy_range(base, &self.file, pos, stop - pos));
             }
             // Marking a chunk not whole in the overlay would serve holes as
-            // data; if the copy failed (a full host disk) the chunk reads
-            // from the backing file, without the partial writes.
-            if result.is_ok() {
-                self.mark(chunk);
+            // data. If the copy failed (a full host disk) the chunk stays
+            // unmarked and the caller fails the request that settled it, so
+            // the guest is not told this write succeeded.
+            match copied {
+                Ok(()) => {
+                    self.deferred.retain(|&(s, _)| s < start || s >= stop);
+                    self.mark(chunk);
+                }
+                Err(err) => result = result.and(Err(err)),
             }
         }
         result
@@ -540,6 +546,52 @@ mod tests {
         want[512..1024].fill(0xee);
         assert_eq!(got, want);
         assert!(ov.pending.is_empty() && ov.deferred.is_empty());
+    }
+
+    /// Unveil overlay-block-io-worker-bug1: whole write A and partial write
+    /// B share clean chunk 1; B skips its copy-up because A holds the chunk;
+    /// A fails and B succeeds, and then the gap copy-up fails (a write-only
+    /// `base` stands in for a read error or ENOSPC). `end_write` reports the
+    /// error, so the request is failed rather than acknowledged, and keeps
+    /// B's range: a later settling of the chunk copies up and marks it, with
+    /// B's bytes kept.
+    #[test]
+    fn test_end_write_failed_copy_up_keeps_ranges_for_retry() {
+        let (_tmp, good_base) = base();
+        let mut ov = Overlay::create(&dir(), SIZE).unwrap();
+        let held_a = ov.begin_write(CHUNK, CHUNK);
+        ov.prepare_write(&good_base, CHUNK + 512, 512).unwrap();
+        let held_b = ov.begin_write(CHUNK + 512, 512);
+        ov.file.write_all_at(&[0xee; 512], CHUNK + 512).unwrap();
+        let bad_base = TempFile::new().unwrap();
+        let bad_base = std::fs::OpenOptions::new()
+            .write(true)
+            .open(bad_base.as_path())
+            .unwrap();
+        ov.end_write(&bad_base, CHUNK, CHUNK, &held_a, false)
+            .unwrap();
+        ov.end_write(&bad_base, CHUNK + 512, 512, &held_b, true)
+            .unwrap_err();
+        assert!(
+            !ov.is_dirty(1),
+            "a chunk not whole in the overlay is not marked"
+        );
+        assert_eq!(ov.deferred, vec![(CHUNK + 512, 512)]);
+
+        // The next write into the chunk settles it, B's bytes included.
+        let held_c = ov.begin_write(CHUNK + 2048, 512);
+        ov.file.write_all_at(&[0xcc; 512], CHUNK + 2048).unwrap();
+        ov.end_write(&good_base, CHUNK + 2048, 512, &held_c, true)
+            .unwrap();
+        assert!(ov.is_dirty(1));
+        assert!(ov.deferred.is_empty());
+        let mut got = vec![0; 4096];
+        ov.file.read_exact_at(&mut got, CHUNK).unwrap();
+        let mut want = vec![0; 4096];
+        good_base.read_exact_at(&mut want, CHUNK).unwrap();
+        want[512..1024].fill(0xee);
+        want[2048..2560].fill(0xcc);
+        assert_eq!(got, want);
     }
 
     /// A whole-chunk write marks its chunks only when it succeeds, and a
