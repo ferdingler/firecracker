@@ -124,15 +124,20 @@ Medium:
   devices' dirty pages first.
 - **A partial async write that skipped its copy-up** behind a whole-chunk write
   that then failed marks the chunk dirty with stale bytes in the rest of it
-  (ec8c13697).
+  (ec8c13697). *Fixed:* when the last write holding a chunk ends, the bytes no
+  successful write covered are copied up from the backing file before the chunk
+  is marked.
 
 Low: a bad `dirty_bitmap_path` makes the microVM unresumable; a mark refused by
 the timer check has already sent the vsock transport reset event (4f6f801cf),
 and a mark with no free event buffer sends none while the reset still drops the
-connections; a Diff snapshot into the loaded memory file changes what a later
+connections (*fixed:* the reset sends the event, or when the guest posts a
+buffer); a Diff snapshot into the loaded memory file changes what a later
 reset restores (A7); a `PATCH /drives` whose drain fails drops in-flight writes
-(ec8c13697); the reset leaves `config.rate_limiter` and `discard_supported`
-stale; a failed drain in a guest device reset panics (predates the feature); a
+(ec8c13697; *fixed:* the update is refused); the reset leaves
+`config.rate_limiter` and `discard_supported` stale (*fixed*); a failed drain in
+a guest device reset panics (predates the feature; *fixed:* the reset fails
+instead, as for a vhost-user drive); a
 late vCPU reply after a timed-out fan-out answers the next command; a pause or
 resume that fails part way leaves the instance state out of step with the vCPUs,
 and a reset is not refused then.

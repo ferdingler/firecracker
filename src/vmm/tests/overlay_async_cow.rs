@@ -62,7 +62,7 @@ fn test_async_partial_write_over_failed_whole_chunk_write() {
         driver.vq.dtable[usize::from(d) + 2].set(status, 1, VIRTQ_DESC_F_WRITE, 0);
         driver.vq.avail.ring[i].set(d);
     }
-    assert!(QSIZE >= 6);
+    const { assert!(QSIZE >= 6) };
     driver.vq.avail.idx.set(2);
 
     // Past this size in the overlay file a write is cut short.

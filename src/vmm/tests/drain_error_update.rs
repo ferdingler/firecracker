@@ -50,7 +50,8 @@ fn test_patch_drive_with_failed_drain_keeps_request() {
     assert!(unsafe { libc::dup2(null.as_raw_fd(), ring_fd()) } >= 0);
 
     // The guest submits a write; it sits on the ring, never submitted.
-    mem.write_slice(&[0xee_u8; 4096], GuestAddress(DATA)).unwrap();
+    mem.write_slice(&[0xee_u8; 4096], GuestAddress(DATA))
+        .unwrap();
     driver.submit(true, 0, 4096);
     block.process_virtio_queues().unwrap();
     assert_eq!(driver.vq.used.idx.get(), 0);

@@ -387,12 +387,12 @@ impl Overlay {
             let mut pos = start;
             for (s, l) in ranges {
                 if s > pos {
-                    result = result.and(copy_range(base, &self.file, pos, s - pos));
+                    result = result.and_then(|()| copy_range(base, &self.file, pos, s - pos));
                 }
                 pos = pos.max(s + l);
             }
             if pos < stop {
-                result = result.and(copy_range(base, &self.file, pos, stop - pos));
+                result = result.and_then(|()| copy_range(base, &self.file, pos, stop - pos));
             }
             // Marking a chunk not whole in the overlay would serve holes as
             // data; if the copy failed (a full host disk) the chunk reads
@@ -533,9 +533,9 @@ mod tests {
         assert!(!ov.is_dirty(1));
         ov.end_write(&base, CHUNK, CHUNK, &held1, false).unwrap();
         assert!(ov.is_dirty(1));
-        let mut got = vec![0; CHUNK as usize];
+        let mut got = vec![0; 4096];
         ov.file.read_exact_at(&mut got, CHUNK).unwrap();
-        let mut want = vec![0; CHUNK as usize];
+        let mut want = vec![0; 4096];
         base.read_exact_at(&mut want, CHUNK).unwrap();
         want[512..1024].fill(0xee);
         assert_eq!(got, want);

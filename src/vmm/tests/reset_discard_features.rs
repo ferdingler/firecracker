@@ -80,14 +80,24 @@ fn test_reset_restores_discard_acked_at_mark() {
     let mut driver = Driver::new(&mem);
     let (_disk, mut block) = drive(&mem, &driver, true);
     let state = mark(&mut block, &mut driver);
-    assert!(discard_ok(&mut block, &mut driver), "discard fails at the mark");
+    assert!(
+        discard_ok(&mut block, &mut driver),
+        "discard fails at the mark"
+    );
 
     guest_renegotiate(&mut block, &mem, &driver, false);
     driver.reset();
-    assert!(!discard_ok(&mut block, &mut driver), "discard accepted without DISCARD");
+    assert!(
+        !discard_ok(&mut block, &mut driver),
+        "discard accepted without DISCARD"
+    );
 
     reset(&mut block, &mut driver, &state);
-    assert_ne!(block.acked_features() & DISCARD_BIT, 0, "acked_features not restored");
+    assert_ne!(
+        block.acked_features() & DISCARD_BIT,
+        0,
+        "acked_features not restored"
+    );
     assert!(
         discard_ok(&mut block, &mut driver),
         "after reset DISCARD is acked as at the mark, but the worker rejects discards"
@@ -102,13 +112,20 @@ fn test_reset_restores_no_discard_acked_at_mark() {
     let mut driver = Driver::new(&mem);
     let (_disk, mut block) = drive(&mem, &driver, false);
     let state = mark(&mut block, &mut driver);
-    assert!(!discard_ok(&mut block, &mut driver), "discard accepted at the mark");
+    assert!(
+        !discard_ok(&mut block, &mut driver),
+        "discard accepted at the mark"
+    );
 
     guest_renegotiate(&mut block, &mem, &driver, true);
     driver.reset();
 
     reset(&mut block, &mut driver, &state);
-    assert_eq!(block.acked_features() & DISCARD_BIT, 0, "acked_features not restored");
+    assert_eq!(
+        block.acked_features() & DISCARD_BIT,
+        0,
+        "acked_features not restored"
+    );
     assert!(
         !discard_ok(&mut block, &mut driver),
         "after reset DISCARD is not acked, but the worker still accepts discards"

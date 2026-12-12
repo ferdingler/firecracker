@@ -74,7 +74,9 @@ curl --unix-socket /tmp/firecracker.socket -X PUT \
     closes the connections the guest had then, also in the microVM that keeps
     running after the mark. Every reset returns the guest to that point, with
     the reset not yet acknowledged, so after each reset the guest acknowledges
-    it again and starts with no connections.
+    it again and starts with no connections. If the mark found no free event
+    buffer, it sent nothing; then the reset sends the event, or sends it when the
+    guest next posts an event buffer.
   - Until the guest acknowledges it, data from the host waits. Data from the
     guest does not, so a guest that connects to the host does not wait for it.
 - Sets every vCPU register back, timer counters included, so the guest clock
@@ -168,9 +170,10 @@ it grows to the most the guest wrote in one cycle and stays there.
   that chunk from the backing file. Linux guests write in 4 KiB blocks, so this
   is rare.
 - The Async engine marks the chunks of a write when it completes successfully,
-  so a failed write leaves them reading the backing file. (A failed whole-chunk
-  write racing a partial write to the same chunk can still leave the rest of the
-  chunk unwritten.)
+  so a failed write leaves them reading the backing file. A partial write to a
+  chunk an earlier whole-chunk write still holds skips the copy-up; when the last
+  write holding the chunk ends, the bytes no successful write covered are copied
+  up first.
 - A discard punches a hole in the overlay (or writes zeros where holes cannot be
   punched); the backing file is untouched.
 - A flush syncs the overlay. If Firecracker stops while marked, the backing file
