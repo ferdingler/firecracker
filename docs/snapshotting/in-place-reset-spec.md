@@ -73,10 +73,11 @@ PPIs).
 
 A mark is refused unless the microVM is paused, tracks dirty pages, runs on
 aarch64 and has only supported devices (MMIO virtio-block on raw images with one
-queue and no worker threads, virtio-net, virtio-vsock). A reset is refused
-without a mark, or on a running microVM without `resume_vm`. A request refused
-for one of these reasons changes nothing; in particular a refused mark keeps an
-earlier one.
+queue and no worker threads, virtio-net, virtio-vsock), and while the guest
+handles an arch timer interrupt on any vCPU (A5: that interrupt's active state
+could not be put back). A reset is refused without a mark, or on a running
+microVM without `resume_vm`. A request refused for one of these reasons changes
+nothing; in particular a refused mark keeps an earlier one.
 
 A reset is also refused, changing nothing, when a drive or device is not as the
 mark left it: a writable drive not marked or without its overlay, a backing file
@@ -209,7 +210,8 @@ host.
   overlay and no mark; a refused reset changes nothing; `Resume` is refused
   after a failed reset; a marked drive's new path is refused; a snapshot is
   refused while a drive without a mark has unsaved overlay bytes. Integration:
-  `test_reset_retry_after_failed_reset`.
+  `test_reset_retry_after_failed_reset`, `test_mark_refused_in_timer_handler` (a
+  bare-metal guest that stays in its timer handler).
 - **Gaps**: not every system call of a mark or a reset has an injected failure.
 
 ### R8
@@ -259,5 +261,5 @@ host.
 - Earlier, before these checks: a GIC interrupt left active by the reset, and an
   arch timer interrupt left active (R6; random stress).
 - An Unveil run (Lean models, model checking, a failing test per finding) found
-  further defects, all but one now fixed; see
+  further defects, all now fixed; see
   [in-place-reset-unveil.md](in-place-reset-unveil.md).

@@ -11,9 +11,9 @@ behaviour intended, and can a user reach it.
 
 Labels: a finding is **agent-confirmed** when a majority of the three reviewers
 upheld it; its severity is the reviewers' median. No finding was rated high.
-Every agent-confirmed finding but one is fixed, each with a regression test
-adapted from its reproduction. The full report (one page per finding) is in the
-run directory, `unveil-runs/fc-reset/`, outside this repository.
+Every agent-confirmed finding is fixed, each with a regression test adapted from
+its reproduction. The full report (one page per finding) is in the run
+directory, `unveil-runs/fc-reset/`, outside this repository.
 
 ## Agent-confirmed, medium
 
@@ -71,10 +71,19 @@ run directory, `unveil-runs/fc-reset/`, outside this repository.
 - **`update_file` on an async drive dropped in-flight requests** without
   completing them. This predates the reset feature (7df135919). *Fixed:* the
   update finishes them into the used ring first, as a snapshot does.
-- **A mark taken inside the arch-timer interrupt handler is not restored**: KVM
+- **A mark taken inside the arch-timer interrupt handler was not restored**: KVM
   ignores a write of the timer interrupt's active bit, so the reset re-inits the
-  vCPU (A5) and the guest's handler state and the GIC disagree. **Open:** fixing
-  it means refusing such a mark, retrying it, or keeping the known gap.
+  vCPU (A5) and the guest's handler state and the GIC disagreed. *Fixed:* such a
+  mark is refused; the caller resumes briefly and marks again.
+
+## Found while fixing
+
+- **Only vCPU 0's redistributor was reset**: the reset addressed the GIC by each
+  vCPU's raw MPIDR, which KVM's attribute mask reduces to vCPU 0, so with more
+  than one vCPU the others' SGI and PPI state was neither cleared nor restored,
+  and an active timer interrupt on them went unseen. The whole-machine pytest
+  check caught it once the LPI fix made the base registers writable. *Fixed:*
+  the reset uses the KVM form of each MPIDR, as a restore does.
 
 ## Not confirmed
 

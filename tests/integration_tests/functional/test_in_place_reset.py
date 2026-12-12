@@ -70,11 +70,29 @@ def connect(vm):
     vm.ssh._init_connection()
 
 
+def mark_paused(vm, **params):
+    """
+    Mark the paused `vm`. A mark taken while the guest handles an arch
+    timer interrupt is refused; as documented, resume briefly and try again.
+    """
+    for _ in range(50):
+        try:
+            vm.api.snapshot_reset_mark.put(**params)
+            return
+        except RuntimeError as err:
+            if "arch timer interrupt" not in str(err):
+                raise
+        vm.resume()
+        time.sleep(0.001)
+        vm.pause()
+    vm.api.snapshot_reset_mark.put(**params)
+
+
 def mark(vm, **params):
     """Mark the running `vm` with no SSH connection open, and resume it."""
     disconnect(vm)
     vm.pause()
-    vm.api.snapshot_reset_mark.put(**params)
+    mark_paused(vm, **params)
     vm.resume()
     connect(vm)
 
@@ -473,7 +491,7 @@ def test_reset_equals_snapshot_at_mark(uvm, data_drive, io_engine, hot_pages):
 
     disconnect(uvm)
     uvm.pause()
-    uvm.api.snapshot_reset_mark.put(hot_pages=hot_pages)
+    mark_paused(uvm, hot_pages=hot_pages)
     at_mark = snap(uvm, "mark")
     mark_state, mark_counters = vmstate_lines(at_mark)
     uvm.resume()
@@ -533,7 +551,7 @@ def test_reset_refusals(uvm):
     uvm.pause()
     with pytest.raises(RuntimeError, match="no reset point"):
         uvm.api.snapshot_reset.put()
-    uvm.api.snapshot_reset_mark.put()
+    mark_paused(uvm)
     uvm.resume()
     with pytest.raises(RuntimeError, match="paused"):
         uvm.api.snapshot_reset.put()

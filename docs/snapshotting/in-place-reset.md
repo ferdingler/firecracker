@@ -30,6 +30,10 @@ Both requests need the microVM to be paused, except a reset with
   no overlay.
 - While a drive is marked, `PATCH /drives/{id}` with a new `path_on_host` is
   refused.
+- A mark is refused while the guest is handling an arch timer interrupt on any
+  vCPU (the error says so): KVM does not let Firecracker set that interrupt's
+  active state back, so such a mark could not be restored. Resume the microVM
+  briefly and mark again; a handler runs for microseconds.
 
 ```bash
 curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
@@ -84,7 +88,9 @@ curl --unix-socket /tmp/firecracker.socket -X PUT \
     handling one when paused, the reset re-initializes that vCPU
     (`KVM_ARM_VCPU_INIT`, then every register, as a restore does), which ends
     it; `reinit_vcpus` in the response counts these. Without this, the guest
-    would never get another timer interrupt.
+    would never get another timer interrupt. The mark itself is never inside
+    such a handler (it is refused there), so ending the interrupt puts the GIC
+    back as it was at the mark.
   - Registers the guest cannot change are not set: the ID and cache-type
     registers, the CCSIDR values and the firmware pseudo-registers (84 of 257 on
     a Graviton host).

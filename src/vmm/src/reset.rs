@@ -539,6 +539,28 @@ impl Vmm {
         let mut state = self
             .save_state(&vm_info)
             .map_err(|e| err(format!("saving state: {e}")))?;
+        // KVM ignores a write of an arch timer interrupt's active bit, so a
+        // mark taken while a guest handles one could not be restored (a
+        // reset re-initializes such a vCPU, which ends the interrupt, A5).
+        // Refuse it: the caller resumes the microVM briefly and marks again.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mpidrs: Vec<u64> = state
+                .vcpu_states
+                .iter()
+                .map(|v| crate::kvm_mpidr(v.mpidr))
+                .collect();
+            let active = kvm_vm
+                .get_irqchip()
+                .timer_active(&mpidrs)
+                .map_err(|e| err(format!("GIC: {e}")))?;
+            if let Some(i) = active.iter().position(|a| *a) {
+                return Err(err(format!(
+                    "vCPU {i} is handling an arch timer interrupt, which a reset cannot \
+                     restore: resume the microVM briefly and mark again"
+                )));
+            }
+        }
         let vcpus = std::mem::take(&mut state.vcpu_states)
             .into_iter()
             .map(Arc::new)
