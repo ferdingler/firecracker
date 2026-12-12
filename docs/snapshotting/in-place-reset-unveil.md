@@ -156,3 +156,44 @@ Low, all fixed:
 
 Found while fixing: the base file's id was read after it was mapped, so a
 failure leaked the mapping; it is now read first.
+
+## Third run (commit bdb900b3b, after both rounds of fixes)
+
+A third run with the same settings found 20 more findings: 19 reproduced by a
+failing test and agent-confirmed (1 medium, 18 low; none high), in 18 root
+causes, and one in the model only (GICv2, which this host cannot create). Four
+come from the second round of fixes; the rest are older gaps on paths the
+earlier runs did not model (gdb, worker-thread drives, virtio-net). None is
+fixed yet.
+
+Medium:
+
+- **A Diff snapshot after a Full snapshot and a reset omits pages the reset
+  reverted**: the reset puts back the mark's dirty base only, so pages a
+  post-mark snapshot already took and the reset changed again are not in the
+  next Diff.
+
+Low:
+
+- Snapshot output paths: only `mem_file_path` is compared with the marked memory
+  file, so `snapshot_path` or a `drive_outputs` path can name a marked drive's
+  backing file or the marked memory file.
+- A mark that fails after saving the state has already sent the vsock transport
+  reset event (also found from the vCPU target); a second mark while that event
+  is unacknowledged sends another (ff85ff4d3); while the event is deferred, host
+  traffic still reaches the guest.
+- A failed re-mark leaves the dropped mark's dirty accounting set.
+- `Overlay::end_write` drops an acknowledged partial write when the gap copy-up
+  fails (0dfa48244).
+- `PATCH /drives` after a failed re-mark can still drop an overlay: the guard
+  asks the reset point, not the drive.
+- Worker-thread drives: a reset does not mark the pages drained reads wrote, and
+  a failed drain in a guest reset panics (the single-thread fixes were not
+  applied there).
+- A multi-queue disk update that fails part way leaves the queues on different
+  files.
+- gdb: a gdb pause can consume an `Exited` reply; gdb resume ignores the
+  incomplete-reset guard; gdb's cached paused flag goes stale after an API
+  `Resume`; a timed-out gdb pause clears an API-paused vCPU's paused state.
+- `pause_vm` does not undo a pause that failed part way.
+- The net reset restores neither the MMDS TCP stack nor the rate limiters.
