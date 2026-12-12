@@ -275,9 +275,17 @@ impl VirtioBlock {
             )
             .map_err(VirtioBlockError::Persist)?;
         resources.is_io_engine_throttled = false;
-        self.lock_rate_limiter()
+        // Derived from the acked features at activation (`activate`).
+        worker.discard_supported =
+            state.virtio_state.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0;
+        let mut rate_limiter = self.lock_rate_limiter();
+        rate_limiter
             .restore_in_place(&state.rate_limiter_state)
             .map_err(VirtioBlockError::RateLimiter)?;
+        // What PATCH /drives and later saves report follows the limiter.
+        let config = RateLimiterConfig::from(&*rate_limiter).into_option();
+        drop(rate_limiter);
+        self.config.rate_limiter = config;
         Ok(())
     }
 }
