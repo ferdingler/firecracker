@@ -214,7 +214,24 @@ host.
   refused while a drive without a mark has unsaved overlay bytes. Integration:
   `test_reset_retry_after_failed_reset`, `test_mark_refused_in_timer_handler` (a
   bare-metal guest that stays in its timer handler).
-- **Gaps**: not every system call of a mark or a reset has an injected failure.
+- Unit, failure at every step (`reset::tests::test_failure_at_every_step`):
+  test-only named failure points (`utils::failpoint`, compiled under
+  `cfg(test)` only; `failpoint!("name", error)` at each fallible, state
+  changing step of a mark, a reset, a drive PATCH, and the vCPU pause, resume,
+  reset and state fan-outs) make the n-th step passed fail. Each scenario (first
+  mark, re-mark, hot variants, reset after guest writes, PATCH of a marked and
+  an unmarked drive, pause, resume) runs with the failure at step 1, 2, ...
+  until a run passes every step. After each failure the test checks the R7
+  contract (nothing observable changed: guest memory, drives as the guest reads
+  them, overlays, the mark, the instance state, the vsock event queue; or, for
+  a reset that began, paused, flagged and refusing to resume), then that a
+  reset to the mark, and a fresh mark and reset, put memory and drives back.
+- **Gaps**: the points are thread-local, so a failure inside a vCPU thread is
+  simulated where the fan-out reads its reply, and a failure of the cleanup of
+  a failed mark (a second fault) is not run. Known defect D1: a mark that
+  fails in `save_state` after `prepare_save` has published a vsock
+  `TRANSPORT_RESET` leaves that event on the guest's queue (accepted by
+  `KNOWN_PUBLISH` in the test).
 
 ### R8
 

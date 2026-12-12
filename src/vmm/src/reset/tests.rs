@@ -29,6 +29,7 @@ use crate::test_utils::mock_resources::{MockBootSourceConfig, MockVmConfig, Mock
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::drive::BlockDeviceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
+use crate::vmm_config::machine_config::MachineConfig;
 use crate::vmm_config::snapshot::{CreateSnapshotParams, MarkParams, ResetParams, SnapshotType};
 use crate::vstate::memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use crate::{EventManager, FcExitCode, Vmm};
@@ -135,12 +136,23 @@ fn rig_with(b_path: Option<&str>) -> Rig {
 
 /// As [`rig_with`], with a vsock device if `with_vsock`.
 fn rig_full(b_path: Option<&str>, with_vsock: bool) -> Rig {
+    rig_sized(b_path, with_vsock, None, 1)
+}
+
+/// As [`rig_full`], with `mem_mib` MiB of guest memory (the default if
+/// `None`) and `vcpus` vCPUs.
+fn rig_sized(b_path: Option<&str>, with_vsock: bool, mem_mib: Option<usize>, vcpus: u16) -> Rig {
     let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
     let mut event_manager = EventManager::new().unwrap();
     let boot_source: BootSourceConfig = MockBootSourceConfig::new().with_default_boot_args().into();
     let mut resources: VmResources = MockVmResources::new()
         .with_boot_source(boot_source)
-        .with_vm_config(MockVmConfig::new().with_dirty_page_tracking().into())
+        .with_vm_config({
+            let mut config: MachineConfig = MockVmConfig::new().with_dirty_page_tracking().into();
+            config.mem_size_mib = mem_mib.unwrap_or(config.mem_size_mib);
+            config.vcpu_count = vcpus;
+            config
+        })
         .into();
     // In-crate tests get a default balloon, which cannot be reset.
     resources.balloon = crate::vmm_config::balloon::BalloonBuilder::new();
@@ -538,17 +550,11 @@ fn test_bad_bitmap_path_is_a_clean_refusal() {
 const EVQ: u64 = BASE + 0x2_0000;
 const EVQ_BUF: u64 = BASE + 0x3_0000;
 
-/// A mark that fails (R7: "leaves no mark and no overlay") must not show the
-/// guest anything: `save_state` runs `prepare_save`, which publishes a vsock
-/// `TRANSPORT_RESET` on the event queue, before the overlays are started. Here
-/// drive `b` cannot get an overlay, the mark fails, and the guest nevertheless
-/// found a TRANSPORT_RESET event in its event queue and will drop every vsock
-/// connection although nothing was marked.
-#[test]
-fn test_failed_mark_publishes_nothing_to_guest() {
+/// The guest's vsock driver: gives the device one event buffer and
+/// activates it. Returns the event queue.
+fn attach_vsock(rig: &Rig) -> &'static VirtQueue<'static> {
     use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
 
-    let rig = rig_full(None, true);
     let evq: &'static VirtQueue<'static> =
         Box::leak(Box::new(VirtQueue::new(GuestAddress(EVQ), rig.mem, 16)));
     let rx: &'static VirtQueue<'static> = Box::leak(Box::new(VirtQueue::new(
@@ -579,6 +585,19 @@ fn test_failed_mark_publishes_nothing_to_guest() {
             v.activate(rig.mem.clone(), default_interrupt()).unwrap();
         })
         .unwrap();
+    evq
+}
+
+/// A mark that fails (R7: "leaves no mark and no overlay") must not show the
+/// guest anything: `save_state` runs `prepare_save`, which publishes a vsock
+/// `TRANSPORT_RESET` on the event queue, before the overlays are started. Here
+/// drive `b` cannot get an overlay, the mark fails, and the guest nevertheless
+/// found a TRANSPORT_RESET event in its event queue and will drop every vsock
+/// connection although nothing was marked.
+#[test]
+fn test_failed_mark_publishes_nothing_to_guest() {
+    let rig = rig_full(None, true);
+    let evq = attach_vsock(&rig);
 
     rig.break_b();
     rig.vmm()
@@ -691,4 +710,513 @@ fn test_patch_path_after_failed_remark_keeps_acked_writes() {
          acknowledged write ({held:?} bytes in the overlay, never stored in the old image) \
          is gone ({after:?})"
     );
+}
+
+// Failure at every step (R7). `crate::utils::failpoint` names every step of
+// the lifecycle that can fail and change state; each operation is run with
+// the failure at step 1, 2, ... until a run passes every step. After each
+// failed run the R7 invariant is checked, then recovery.
+
+const STEP_MEM_MIB: usize = 16;
+const GUEST_DIRTY: u64 = crate::arch::DRAM_MEM_START + 0x20_0000;
+
+/// What a failed operation may not have changed, taken by [`Rig::observe`].
+#[derive(PartialEq)]
+struct Observed {
+    /// Guest memory (only while the microVM is paused: a running guest
+    /// changes it).
+    memory: Option<Vec<u8>>,
+    /// Each writable drive as the guest reads it (backing file and overlay).
+    drives: Vec<(String, Vec<u8>)>,
+    /// Bytes in each drive's overlay, and the backing path.
+    overlays: Vec<(String, Option<u64>)>,
+    paths: Vec<String>,
+    /// Identity of the mark (its address), if there is one.
+    mark: Option<usize>,
+    state: crate::VmState,
+    incomplete: bool,
+    all_vcpus_paused: bool,
+    /// Events the device has put on the vsock event queue.
+    vsock_events: u16,
+}
+
+impl Rig {
+    fn observe(&self, evq: &VirtQueue<'_>) -> Observed {
+        let vmm = self.vmm();
+        let paused = vmm.instance_info.state == crate::VmState::Paused;
+        let memory = paused.then(|| {
+            let mut bytes = vec![0u8; STEP_MEM_MIB << 20];
+            self.mem
+                .read_slice(&mut bytes, GuestAddress(crate::arch::DRAM_MEM_START))
+                .unwrap();
+            bytes
+        });
+        let mut drives = Vec::new();
+        let mut paths = Vec::new();
+        vmm.device_manager
+            .for_each_writable_drive(|id, block| {
+                let out = self.dirs[0].as_path().join(format!("observe-{id}"));
+                block.write_out(&out, false)?;
+                drives.push((id.to_string(), std::fs::read(out).unwrap()));
+                paths.push(block.backing_path().to_string());
+                Ok(())
+            })
+            .unwrap();
+        let mark = vmm
+            .reset_point
+            .as_ref()
+            .map(|rp| std::ptr::from_ref::<crate::reset::ResetPoint>(rp) as usize);
+        let (state, incomplete) = (vmm.instance_info.state.clone(), vmm.reset_incomplete);
+        let all_vcpus_paused = vmm.vm.as_kvm().unwrap().all_vcpus_paused();
+        drop(vmm);
+        Observed {
+            memory,
+            drives,
+            overlays: self.overlays(),
+            paths,
+            mark,
+            state,
+            incomplete,
+            all_vcpus_paused,
+            vsock_events: evq.used.idx.get(),
+        }
+    }
+
+    /// The guest writes memory and both drives.
+    fn write_all(&self, byte: u8) {
+        self.mem
+            .write_slice(&[byte; 8192], GuestAddress(GUEST_DIRTY + 4090))
+            .unwrap();
+        self.write_a(byte);
+        self.write_b(byte);
+    }
+}
+
+/// What to say about the first difference of two byte strings.
+fn first_diff(a: &[u8], b: &[u8]) -> String {
+    match a.iter().zip(b).position(|(x, y)| x != y) {
+        Some(i) => format!(
+            "first difference at offset {i:#x}: {:#x} != {:#x}",
+            a[i], b[i]
+        ),
+        None => format!("lengths {} and {}", a.len(), b.len()),
+    }
+}
+
+/// Guest memory and the drives as the guest reads them are equal.
+fn visible_same(a: &Observed, b: &Observed) -> Result<(), String> {
+    if a.memory != b.memory {
+        let none: &[u8] = &[];
+        let (x, y) = (
+            a.memory.as_deref().unwrap_or(none),
+            b.memory.as_deref().unwrap_or(none),
+        );
+        return Err(format!("guest memory differs: {}", first_diff(x, y)));
+    }
+    for ((id, x), (_, y)) in a.drives.iter().zip(&b.drives) {
+        if x != y {
+            return Err(format!("drive {id} differs: {}", first_diff(x, y)));
+        }
+    }
+    Ok(())
+}
+
+/// Everything observed is equal, with a message naming what differs.
+fn same(a: &Observed, b: &Observed) -> Result<(), String> {
+    visible_same(a, b)?;
+    macro_rules! field {
+        ($f:ident) => {
+            if a.$f != b.$f {
+                return Err(format!(
+                    "{} differs: {:?} != {:?}",
+                    stringify!($f),
+                    a.$f,
+                    b.$f
+                ));
+            }
+        };
+    }
+    field!(overlays);
+    field!(paths);
+    field!(mark);
+    field!(state);
+    field!(incomplete);
+    field!(all_vcpus_paused);
+    field!(vsock_events);
+    Ok(())
+}
+
+/// Known defect D1: `Vmm::save_state` saves the devices first
+/// (`prepare_save` publishes a vsock `TRANSPORT_RESET` event to the guest),
+/// then KVM's state. A mark that fails in the second part (or in the
+/// vCPU state read there) has told the guest to drop its vsock connections
+/// but leaves no mark. The event cannot be taken back, and the order cannot
+/// change (a device interrupt raised by `prepare_save` would be lost from
+/// the saved GIC), so this stays until the design decides. Failures at these
+/// points are accepted if the event queue gained exactly that event.
+const KNOWN_PUBLISH: &[&str] = &["mark:save_state", "vcpu:save_state"];
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Mark {
+        hot: bool,
+    },
+    Reset {
+        bitmap: bool,
+    },
+    /// PATCH of drive `a`'s `path_on_host`.
+    Patch,
+    Pause,
+    Resume,
+}
+
+struct Scenario {
+    name: &'static str,
+    /// A mark (hot or not) is taken first.
+    marked: Option<bool>,
+    /// The guest writes memory and drives after the mark, before the op.
+    writes: bool,
+    /// The microVM runs when the op starts.
+    running: bool,
+    op: Op,
+    /// Without an injected failure the op succeeds (it is refused if not).
+    succeeds: bool,
+}
+
+const fn scenario(
+    name: &'static str,
+    marked: Option<bool>,
+    writes: bool,
+    running: bool,
+    op: Op,
+    succeeds: bool,
+) -> Scenario {
+    Scenario {
+        name,
+        marked,
+        writes,
+        running,
+        op,
+        succeeds,
+    }
+}
+
+const SCENARIOS: &[Scenario] = &[
+    scenario(
+        "first mark",
+        None,
+        true,
+        false,
+        Op::Mark { hot: false },
+        true,
+    ),
+    scenario(
+        "first mark, hot pages",
+        None,
+        true,
+        false,
+        Op::Mark { hot: true },
+        true,
+    ),
+    scenario(
+        "re-mark",
+        Some(false),
+        true,
+        false,
+        Op::Mark { hot: false },
+        true,
+    ),
+    scenario(
+        "re-mark, hot pages",
+        Some(true),
+        true,
+        false,
+        Op::Mark { hot: true },
+        true,
+    ),
+    scenario(
+        "reset after writes",
+        Some(false),
+        true,
+        false,
+        Op::Reset { bitmap: false },
+        true,
+    ),
+    scenario(
+        "reset with bitmap",
+        Some(false),
+        true,
+        false,
+        Op::Reset { bitmap: true },
+        true,
+    ),
+    scenario(
+        "hot reset after writes",
+        Some(true),
+        true,
+        false,
+        Op::Reset { bitmap: true },
+        true,
+    ),
+    scenario(
+        "PATCH of a marked drive",
+        Some(false),
+        true,
+        false,
+        Op::Patch,
+        false,
+    ),
+    scenario(
+        "PATCH of an unmarked drive",
+        None,
+        true,
+        false,
+        Op::Patch,
+        true,
+    ),
+    scenario("pause", Some(false), true, true, Op::Pause, true),
+    scenario("resume", Some(false), true, false, Op::Resume, true),
+];
+
+/// The first run of `sc`: a microVM with the scenario's earlier history,
+/// `(rig, evq, state at the mark)`.
+fn step_setup(sc: &Scenario) -> (Rig, &'static VirtQueue<'static>, Option<Observed>) {
+    let rig = rig_sized(None, true, Some(STEP_MEM_MIB), 2);
+    let evq = attach_vsock(&rig);
+    let mut at_mark = None;
+    if let Some(hot) = sc.marked {
+        let params = MarkParams {
+            hot_pages: hot,
+            uffd_refetch: false,
+        };
+        rig.vmm().mark_reset_point(&params).unwrap();
+        at_mark = Some(rig.observe(evq));
+    }
+    if sc.writes {
+        rig.write_all(0xee);
+    }
+    if sc.running {
+        rig.vmm().resume_vm().unwrap();
+    }
+    (rig, evq, at_mark)
+}
+
+fn step_op(rig: &Rig, op: Op) -> Result<(), String> {
+    let other = rig.path("a").with_file_name("other.img");
+    match op {
+        Op::Mark { hot } => rig
+            .vmm()
+            .mark_reset_point(&MarkParams {
+                hot_pages: hot,
+                uffd_refetch: false,
+            })
+            .map_err(|e| e.to_string()),
+        Op::Reset { bitmap } => rig
+            .vmm()
+            .reset_to_mark(&ResetParams {
+                dirty_bitmap_path: bitmap.then(|| rig.dirs[0].as_path().join("dirty.bitmap")),
+                ..Default::default()
+            })
+            .map(drop)
+            .map_err(|e| e.to_string()),
+        Op::Patch => rig
+            .vmm()
+            .update_block_device_path("a", other.to_str().unwrap().to_string())
+            .map_err(|e| e.to_string()),
+        Op::Pause => rig.vmm().pause_vm().map_err(|e| e.to_string()),
+        Op::Resume => rig.vmm().resume_vm().map_err(|e| e.to_string()),
+    }
+}
+
+/// R7 after `op` failed at `point`: nothing observable changed, or, for a
+/// reset that began, the microVM is paused, flagged, and refuses to resume.
+fn check_failed(
+    rig: &Rig,
+    evq: &VirtQueue<'_>,
+    sc: &Scenario,
+    point: &str,
+    before: &Observed,
+) -> Result<(), String> {
+    let after = rig.observe(evq);
+    match sc.op {
+        Op::Reset { .. } if after.incomplete => {
+            if after.state != crate::VmState::Paused {
+                return Err(format!("partly reset but {:?}", after.state));
+            }
+            if after.mark != before.mark {
+                return Err("the reset lost the mark".into());
+            }
+            let resumed = rig.vmm().resume_vm();
+            if resumed.is_ok() {
+                return Err("a partly reset microVM resumed".into());
+            }
+            Ok(())
+        }
+        Op::Mark { .. } => {
+            // Either the earlier mark with everything as it was (nothing
+            // was touched), or no mark and no overlay.
+            if after.mark.is_some() {
+                return same(before, &after);
+            }
+            if after.overlays.iter().any(|(_, o)| o.is_some()) {
+                return Err(format!("no mark but overlays {:?}", after.overlays));
+            }
+            if KNOWN_PUBLISH.contains(&point) && after.vsock_events == before.vsock_events + 1 {
+                // Known defect D1 (see KNOWN_PUBLISH): not compared.
+                return Ok(());
+            }
+            visible_same(before, &after)?;
+            if (&before.state, before.incomplete, before.vsock_events)
+                != (&after.state, after.incomplete, after.vsock_events)
+            {
+                return Err("the state or the vsock event queue changed".into());
+            }
+            Ok(())
+        }
+        Op::Pause | Op::Resume => {
+            // A guest that ran has changed memory and its event queue.
+            let strip = |o: &Observed| Observed {
+                memory: None,
+                vsock_events: 0,
+                ..clone_observed(o)
+            };
+            same(&strip(before), &strip(&after))
+        }
+        _ => same(before, &after),
+    }
+}
+
+fn clone_observed(o: &Observed) -> Observed {
+    Observed {
+        memory: o.memory.clone(),
+        drives: o.drives.clone(),
+        overlays: o.overlays.clone(),
+        paths: o.paths.clone(),
+        mark: o.mark,
+        state: o.state.clone(),
+        incomplete: o.incomplete,
+        all_vcpus_paused: o.all_vcpus_paused,
+        vsock_events: o.vsock_events,
+    }
+}
+
+/// After a failed operation: the microVM works. A pending mark's reset, the
+/// operation again, then a fresh mark and a reset put the guest-visible
+/// state back to what it was at the mark.
+fn recover(
+    rig: &Rig,
+    evq: &VirtQueue<'_>,
+    sc: &Scenario,
+    at_mark: &Option<Observed>,
+) -> Result<(), String> {
+    let visible = visible_same;
+    if rig.vmm().instance_info.state != crate::VmState::Paused {
+        rig.vmm().pause_vm().map_err(|e| format!("pause: {e}"))?;
+    }
+    match sc.op {
+        Op::Reset { .. } | Op::Pause | Op::Resume if at_mark.is_some() => {
+            rig.vmm()
+                .reset_to_mark(&ResetParams::default())
+                .map_err(|e| format!("reset: {e}"))?;
+            visible(at_mark.as_ref().unwrap(), &rig.observe(evq))
+                .map_err(|e| format!("after reset: {e}"))?;
+            rig.vmm().resume_vm().map_err(|e| format!("resume: {e}"))?;
+            rig.vmm().pause_vm().map_err(|e| format!("pause: {e}"))?;
+        }
+        Op::Patch if sc.marked.is_none() => {
+            step_op(rig, sc.op).map_err(|e| format!("PATCH again: {e}"))?;
+        }
+        _ => {}
+    }
+    // A fresh mark, writes, a reset.
+    rig.vmm()
+        .mark_reset_point(&MarkParams::default())
+        .map_err(|e| format!("fresh mark: {e}"))?;
+    let marked = rig.observe(evq);
+    rig.write_all(0x11);
+    rig.vmm()
+        .reset_to_mark(&ResetParams::default())
+        .map_err(|e| format!("reset to the fresh mark: {e}"))?;
+    visible(&marked, &rig.observe(evq)).map_err(|e| format!("after the fresh reset: {e}"))?;
+    rig.vmm().resume_vm().map_err(|e| format!("resume: {e}"))?;
+    rig.vmm().stop(FcExitCode::Ok);
+    Ok(())
+}
+
+/// Every operation, failing at every step it passes.
+#[test]
+fn test_failure_at_every_step() {
+    use crate::utils::failpoint;
+    use std::collections::BTreeSet;
+
+    let mut points = BTreeSet::new();
+    for sc in SCENARIOS {
+        let mut k = 1;
+        loop {
+            let (rig, evq, at_mark) = step_setup(sc);
+            std::fs::write(
+                rig.path("a").with_file_name("other.img"),
+                vec![0x5a; usize::try_from(DISK).unwrap()],
+            )
+            .unwrap();
+            let before = rig.observe(evq);
+            failpoint::arm(k);
+            let result = step_op(&rig, sc.op);
+            let (injected, hits) = (failpoint::injected(), failpoint::hits());
+            failpoint::disarm();
+            let Some(point) = injected else {
+                assert_eq!(
+                    result.is_ok(),
+                    sc.succeeds,
+                    "{}: without a failure the op returned {result:?}",
+                    sc.name
+                );
+                if sc.succeeds {
+                    assert!(k > 1, "{}: the operation passed no failure point", sc.name);
+                }
+                assert!(hits < k, "{}: a point was passed but not failed", sc.name);
+                eprintln!("{}: {} steps", sc.name, k - 1);
+                rig.vmm().stop(FcExitCode::Ok);
+                break;
+            };
+            points.insert(point);
+            assert!(
+                result.is_err(),
+                "{} (step {k}, {point}): the op succeeded",
+                sc.name
+            );
+            let ctx = format!("{} failing at step {k} ({point})", sc.name);
+            check_failed(&rig, evq, sc, point, &before).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            recover(&rig, evq, sc, &at_mark).unwrap_or_else(|e| panic!("{ctx}: recovery: {e}"));
+            k += 1;
+            assert!(k < 200, "{}: more than 200 steps", sc.name);
+        }
+    }
+    // The instrumentation reaches each stage (a point renamed away or never
+    // reached would otherwise go unnoticed).
+    for want in [
+        "mark:save_state",
+        "overlay:create",
+        "overlay:restart_copy",
+        "drive:start_overlay",
+        "vm:get_dirty_log",
+        "vm:manual_dirty_log",
+        "reset:drain",
+        "reset:write_bitmap",
+        "reset:slot",
+        "reset:drive_overlay",
+        "reset:device",
+        "reset:block_limiter",
+        "vcpu:reset_send",
+        "vcpu:reset_reply",
+        "reset:gic",
+        "patch:open",
+        "vcpu:pause_reply",
+        "vcpu:resume_reply",
+    ] {
+        assert!(
+            points.contains(want),
+            "point {want} never failed a run: {points:?}"
+        );
+    }
 }
