@@ -582,7 +582,8 @@ impl BlockResources {
         // nothing is left in flight here; a failure now is logged, not fatal to the VMM.
         // TODO: decide whether the wait should be bounded.
         // https://github.com/firecracker-microvm/firecracker/issues/6281
-        if let Err(err) = self.disk.file_engine.drain(true) {
+        // This runs on the vCPU thread that wrote the reset, so it must not read eventfds.
+        if let Err(err) = self.disk.file_engine.discard_for_guest_reset() {
             error!("Failed to reset block IO engine: {err:?}");
         }
         self.is_io_engine_throttled = false;
@@ -1148,7 +1149,7 @@ impl VirtioDevice for VirtioBlock {
                     .resources
                     .disk
                     .file_engine
-                    .drain_for_reset(&worker.active_state.mem)
+                    .wait_for_guest_reset(&worker.active_state.mem)
                 {
                     // The guest chooses when to reset, so this must not take
                     // the VMM down. As for a vhost-user drive, report the reset

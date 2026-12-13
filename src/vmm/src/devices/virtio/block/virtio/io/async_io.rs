@@ -604,6 +604,32 @@ impl AsyncFileEngine {
         Ok(())
     }
 
+    /// As `drain_for_reset`, for a guest device reset, which runs on a vCPU
+    /// thread. That thread's seccomp filter has no `read`, so the completion
+    /// eventfd keeps its count: the reset leaves the device inactive, and the
+    /// event handler of an inactive device reads and drops it.
+    pub fn wait_for_guest_reset(&mut self, mem: &GuestMemoryMmap) -> Result<(), AsyncIoError> {
+        crate::utils::failpoint::failpoint!(
+            "reset:drain_async",
+            AsyncIoError::IoUring(IoUringError::FullCQueue)
+        );
+        self.ring
+            .submit_and_wait_all()
+            .map_err(AsyncIoError::IoUring)?;
+        while self.pop(mem)?.is_some() {}
+        Ok(())
+    }
+
+    /// As `drain(true)`, for a guest device reset (see `wait_for_guest_reset`):
+    /// the completion eventfd is left for the inactive device's event handler.
+    pub fn discard_for_guest_reset(&mut self) -> Result<(), AsyncIoError> {
+        self.ring
+            .submit_and_wait_all()
+            .map_err(AsyncIoError::IoUring)?;
+        while self.do_pop()?.is_some() {}
+        Ok(())
+    }
+
     pub fn drain_and_flush(&mut self, discard_cqes: bool) -> Result<(), AsyncIoError> {
         self.drain(discard_cqes)?;
 

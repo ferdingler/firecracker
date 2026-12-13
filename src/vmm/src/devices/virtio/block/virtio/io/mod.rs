@@ -299,6 +299,26 @@ impl FileEngine {
         }
     }
 
+    /// `drain_for_reset` for a guest device reset, on a vCPU thread.
+    pub fn wait_for_guest_reset(&mut self, mem: &GuestMemoryMmap) -> Result<(), BlockIoError> {
+        match self {
+            FileEngine::Async(engine) => engine
+                .wait_for_guest_reset(mem)
+                .map_err(BlockIoError::Async),
+            FileEngine::Sync(_) | FileEngine::Vmdk(_) => Ok(()),
+        }
+    }
+
+    /// `drain(true)` for a guest device reset, on a vCPU thread.
+    pub fn discard_for_guest_reset(&mut self) -> Result<(), BlockIoError> {
+        match self {
+            FileEngine::Async(engine) => engine
+                .discard_for_guest_reset()
+                .map_err(BlockIoError::Async),
+            FileEngine::Sync(_) | FileEngine::Vmdk(_) => Ok(()),
+        }
+    }
+
     pub fn drain(&mut self, discard: bool) -> Result<(), BlockIoError> {
         match self {
             FileEngine::Async(engine) => engine.drain(discard).map_err(BlockIoError::Async),
