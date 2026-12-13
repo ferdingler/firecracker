@@ -547,6 +547,12 @@ impl RateLimiter {
             BucketUpdate::Update(tb) => self.ops = Some(tb),
             BucketUpdate::None => (),
         };
+        // With no bucket left there is nothing to wait for: drop the blocked state so
+        // `consume()` stops refusing because of a debt that no longer exists. The timer stays
+        // armed and its event, when it fires, is still handled normally.
+        if self.bandwidth.is_none() && self.ops.is_none() {
+            self.timer_active.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Returns an immutable view of the inner bandwidth token bucket.
@@ -1261,6 +1267,29 @@ pub(crate) mod tests {
         x.update_buckets(BucketUpdate::Disabled, BucketUpdate::Disabled);
         assert_eq!(x.bandwidth, None);
         assert_eq!(x.ops, None);
+    }
+
+    #[test]
+    fn test_g9_disable_clears_overconsumption_debt() {
+        // Operator PATCH disables the ops/bytes limit while the limiter is blocked on an
+        // over-consumption debt timer. With no bucket left, consume() must succeed at once.
+        let clock = MockClock::new();
+        let mut l = RateLimiter::new_mocked(1000, 0, 1000, 0, 0, 0, &clock);
+        // Borrow 1.5x the bucket: timer armed for 1500 ms.
+        assert!(l.consume(2500, TokenType::Bytes));
+        assert!(l.is_blocked());
+
+        l.update_buckets(BucketUpdate::Disabled, BucketUpdate::None);
+        assert!(l.bandwidth().is_none());
+
+        // Only 10 ms later, far before the old debt expires.
+        clock.advance(Duration::from_millis(10));
+        assert!(
+            l.consume(1, TokenType::Bytes),
+            "consume refused after the limit was disabled (blocked={}): the old over-consumption \
+             timer is still in force",
+            l.is_blocked()
+        );
     }
 
     #[test]
