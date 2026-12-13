@@ -287,6 +287,34 @@ impl BlockWorker {
         }
     }
 
+    /// Take a guest notification without processing the queue, while a new
+    /// disk image is readied. `resume_after_disk_update` picks it up.
+    fn consume_queue_event(&mut self) {
+        self.metrics.queue_event_count.inc();
+        if let Err(err) = self.resources.queue_evt.read() {
+            error!("Failed to get queue event: {:?}", err);
+            self.metrics.event_fails.inc();
+        }
+    }
+
+    /// Take the completions on the ring without submitting more requests,
+    /// while a new disk image is readied.
+    fn complete_only(&mut self) {
+        let engine = unwrap_async_file_engine_or_return!(&mut self.resources.disk.file_engine);
+        if let Err(err) = engine.completion_evt().read() {
+            error!("Failed to get async completion event: {:?}", err);
+        } else {
+            self.process_async_completion_queue();
+        }
+    }
+
+    /// Process the requests that arrived while a new disk image was readied.
+    fn resume_after_disk_update(&mut self) {
+        self.resources.is_io_engine_throttled = false;
+        self.process_queue()
+            .unwrap_or_else(|err| error!("Failed to process block queue: {:?}", err));
+    }
+
     pub(crate) fn drain_and_flush(&mut self, discard: bool) {
         if let Err(err) = self.resources.disk.file_engine.drain_and_flush(discard) {
             error!("Failed to drain ops and flush block data: {:?}", err);
@@ -645,6 +673,9 @@ impl ThreadedWorker {
             }
             _ => panic!("Disk image update finished while worker is not active"),
         };
+        if let WorkerState::Running(worker) = &mut self.state {
+            worker.resume_after_disk_update();
+        }
         self.reply(ControlResponse::DiskUpdated(Ok(nsectors)));
     }
 
@@ -823,8 +854,14 @@ impl MutEventSubscriber for ThreadedWorker {
             return;
         }
 
+        // Between `PrepareDiskImage` and `FinishDiskImage` nothing is
+        // submitted: a request on the old ring would be lost when the commit
+        // replaces it. The queue is processed again at `FinishDiskImage`.
+        let updating = self.prepared.is_some();
         if let WorkerState::Running(worker) = &mut self.state {
             match source {
+                Self::PROCESS_QUEUE if updating => worker.consume_queue_event(),
+                Self::PROCESS_ASYNC_COMPLETION if updating => worker.complete_only(),
                 Self::PROCESS_QUEUE => worker.process_queue_event(),
                 Self::PROCESS_ASYNC_COMPLETION => worker.process_async_completion_event(),
                 Self::PROCESS_CONTROL => self.process_control_event(ops),
@@ -973,6 +1010,66 @@ mod tests {
         assert_eq!(vq.used.idx.get(), 1);
         assert_eq!(vq.used.ring[0].get().id, 0);
         assert_eq!(vq.used.ring[0].get().len, VIRTIO_BLK_ID_BYTES + 1);
+        assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
+
+        handle.finish(FlushMode::Drain);
+    }
+
+    /// A request made available between `PrepareDiskImage` and
+    /// `FinishDiskImage` is not submitted to the ring the commit replaces:
+    /// it is served, from the new image, once the update has finished.
+    #[test]
+    fn test_request_in_disk_update_window() {
+        use std::time::{Duration, Instant};
+
+        let mut block = default_block(FileEngineType::Async);
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        set_queue(&mut block, 0, vq.create_queue());
+        let BlockRuntimeState::Configuring(mut resources, _) =
+            std::mem::replace(&mut block.state, BlockRuntimeState::Placeholder)
+        else {
+            unreachable!()
+        };
+        let mut resources = resources.pop().unwrap();
+        resources.queue.initialize(&mem).unwrap();
+        let queue_evt = resources.queue_evt.try_clone().unwrap();
+        let guest_kick = resources.queue_evt.try_clone().unwrap();
+        let worker = BlockWorker {
+            resources,
+            active_state: ActiveState {
+                mem: mem.clone(),
+                interrupt: default_interrupt(),
+            },
+            rate_limiter: block.rate_limiter.clone(),
+            is_blocked: block.lock_rate_limiter().clone_blocked_flag(),
+            discard_supported: false,
+            metrics: block.metrics.clone(),
+        };
+        let handle = WorkerHandle::spawn(Arc::new(vec![]), queue_evt, "fc_test".into()).unwrap();
+        handle.start(worker);
+
+        let new_image = vmm_sys_util::tempfile::TempFile::new().unwrap();
+        new_image.as_file().set_len(0x1000).unwrap();
+        handle
+            .prepare_disk_image(new_image.as_path().to_str().unwrap().to_string(), false)
+            .unwrap();
+
+        // The guest reads a sector while the update is prepared.
+        read_blk_req_descriptors(&vq);
+        vq.dtable[1].len.set(0x200);
+        vq.avail.idx.set(1);
+        guest_kick.write(1).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(vq.used.idx.get(), 0, "request submitted in the window");
+
+        handle.finish_disk_image(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vq.used.idx.get() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(vq.used.idx.get(), 1, "request lost across the update");
+        let status_addr = GuestAddress(vq.dtable[2].addr.get());
         assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
 
         handle.finish(FlushMode::Drain);
