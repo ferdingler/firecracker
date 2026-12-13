@@ -237,11 +237,11 @@ impl MsixConfig {
             }
         }
 
-        // If the Function Mask bit was set, and has just been cleared, it's
-        // important to go through the entire PBA to check if there was any
-        // pending MSI-X message to inject, given that the vector is not
-        // masked.
-        if old_masked && !self.masked {
+        // If vectors have just become deliverable (the Function Mask bit was cleared, or
+        // MSI-X was enabled with the Function Mask clear), it's important to go through the
+        // entire PBA to check if there was any pending MSI-X message to inject, given that
+        // the vector is not masked.
+        if self.enabled && !self.masked && (old_masked || !old_enabled) {
             for (index, entry) in self.table_entries.clone().iter().enumerate() {
                 // Table indices are bounded by MAX_MSIX_VECTORS_PER_DEVICE (2048), fitting in u16.
                 #[allow(clippy::cast_possible_truncation)]
@@ -1025,5 +1025,40 @@ mod tests {
         triggers_cnt += 1;
         assert_eq!(METRICS.interrupts.triggers.count(), triggers_cnt);
         assert_eq!(config.get_pba_bit(0), 0);
+    }
+
+    /// Unveil fc-dev-conc ta-g6 (c11): a completion arrives while the vector entry is masked
+    /// (device.rs trigger sets the PBA bit). The guest then clears MSI-X Enable, unmasks the
+    /// entry (no injection while disabled) and sets Enable again with Function Mask clear.
+    /// PCIe: a pending vector that is enabled and unmasked must be delivered and its PBA bit
+    /// cleared. All guest steps use the MMIO-level entry points (message control and table writes).
+    #[test]
+    fn test_ta_g6_pending_bit_delivered_on_enable_without_function_mask() {
+        let mut config = MsixConfig::new(msix_vector_group(2), PciSBDF::from(0x42));
+
+        // Guest enables MSI-X with Function Mask clear; entry 0 is still masked.
+        config.write_msg_ctl_register(2, &0x8000u16.to_le_bytes());
+        // Device completes work on vector 0: trigger() sees entry.masked() and records pending.
+        config.set_pba_bit(0, false);
+        assert_eq!(config.get_pba_bit(0), 1);
+
+        // Guest disables MSI-X, unmasks the table entry (no injection: function disabled).
+        config.write_msg_ctl_register(2, &0x0000u16.to_le_bytes());
+        config.write_table(0xc, &0u32.to_le_bytes());
+        assert_eq!(config.get_pba_bit(0), 1);
+
+        // Guest enables MSI-X again, Function Mask stays clear.
+        config.write_msg_ctl_register(2, &0x8000u16.to_le_bytes());
+
+        let enabled = config.enabled;
+        let masked = config.masked;
+        let entry_masked = config.table_entries[0].masked();
+        let pba = config.get_pba_bit(0);
+        assert!(enabled && !masked && !entry_masked);
+        assert_eq!(
+            pba, 0,
+            "pending vector 0 left in the PBA although MSI-X is enabled, function unmasked and \
+             entry unmasked"
+        );
     }
 }
