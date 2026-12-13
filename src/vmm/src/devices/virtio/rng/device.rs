@@ -733,4 +733,49 @@ mod tests {
             "small request ({SIZE} bytes) should be served in full, got {bytes}"
         );
     }
+
+    /// Unveil g1/cx1: a guest rng request whose writable descriptor lies in an unplugged
+    /// virtio-mem slot (PROT_NONE on the host) must be rejected, not written through.
+    /// On unfixed code the host write faults and the VMM process dies with SIGSEGV.
+    #[test]
+    fn test_unveil_g1_rng_descriptor_in_unplugged_slot() {
+        use vm_memory::GuestAddress;
+
+        use crate::arch::host_page_size;
+        use crate::vmm_config::machine_config::HugePageConfig;
+        use crate::vstate::memory::{GuestMemoryMmap, GuestRegionMmapExt, anonymous};
+
+        let slot_size = 64 * host_page_size();
+        let hot_base = GuestAddress(1 << 30);
+        let dram = anonymous(&[(GuestAddress(0), 1 << 20)], false, HugePageConfig::None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let hot = anonymous(&[(hot_base, 2 * slot_size)], false, HugePageConfig::None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let hot = GuestRegionMmapExt::hotpluggable_from_mmap_region(hot, 1, slot_size);
+        // Same as KvmVm::register_hotpluggable_memory_region: unplugged slots are PROT_NONE.
+        for (slot, plugged) in hot.slots() {
+            assert!(!plugged);
+            slot.protect(true).unwrap();
+        }
+        let mem = GuestMemoryMmap::from_regions(vec![
+            GuestRegionMmapExt::dram_from_mmap_region(dram, 0),
+            hot,
+        ])
+        .unwrap();
+
+        let mut th = VirtioTestHelper::<Entropy>::new(&mem, default_entropy());
+        th.activate_device(&mem);
+        // The guest reads the slot address from the virtio-mem config and posts it to rng.
+        th.add_scatter_gather(RNG_QUEUE, &[(0, hot_base.0, 64, VIRTQ_DESC_F_WRITE)]);
+        th.emulate_for_msec(100).unwrap();
+
+        // Reached only if the VMM survived: the request must have failed, not produced bytes.
+        assert_eq!(th.device().metrics.entropy_bytes.count(), 0);
+    }
 }

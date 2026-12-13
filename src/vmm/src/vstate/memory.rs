@@ -921,7 +921,19 @@ impl GuestMemoryRegion for GuestRegionMmapExt {
         offset: MemoryRegionAddress,
         count: usize,
     ) -> vm_memory::guest_memory::Result<VolatileSlice<'_, BS<'_, Self::B>>> {
-        self.inner.get_slice(offset, count)
+        let slice = self.inner.get_slice(offset, count)?;
+        // Unplugged slots of a hotpluggable region are PROT_NONE on the host, so every access
+        // that goes through a slice (descriptor buffers, `read_obj`, `write_obj`, ...) must
+        // refuse a range that touches one. Dram regions are always plugged and skip the check.
+        if self.region_type == GuestRegionType::Hotpluggable && count > 0 {
+            let first = u64_to_usize(offset.raw_value()) / self.slot_size;
+            let last = (u64_to_usize(offset.raw_value()) + count - 1) / self.slot_size;
+            let plugged = self.plugged.lock().unwrap();
+            if (first..=last).any(|idx| !plugged[idx]) {
+                return Err(GuestMemoryError::HostAddressNotAvailable);
+            }
+        }
+        Ok(slice)
     }
 }
 

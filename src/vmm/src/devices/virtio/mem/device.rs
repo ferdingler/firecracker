@@ -284,10 +284,18 @@ impl VirtioMem {
         used_idx: u16,
     ) -> Result<(), VirtioMemError> {
         debug!("virtio-mem: Response: {:?}", resp);
-        self.guest_memory()
+        if self
+            .guest_memory()
             .write_obj(virtio_mem::virtio_mem_resp::from(resp), resp_addr)
-            .map_err(|_| VirtioMemError::DescriptorWriteFailed)
-            .map(|_| size_of::<virtio_mem::virtio_mem_resp>())?;
+            .is_err()
+        {
+            // The request was already handled: still hand the head back to the driver, with
+            // nothing written, instead of leaving it outstanding forever.
+            self.queues[MEM_QUEUE]
+                .add_used(used_idx, 0)
+                .map_err(VirtioMemError::QueueError)?;
+            return Err(VirtioMemError::DescriptorWriteFailed);
+        }
         self.queues[MEM_QUEUE]
             .add_used(
                 used_idx,
@@ -386,6 +394,13 @@ impl VirtioMem {
         }
     }
 
+    /// Whether a response written at `resp_addr` would land in `[start, start + len)`.
+    fn resp_overlaps(resp_addr: GuestAddress, start: GuestAddress, len: usize) -> bool {
+        let resp_len = usize_to_u64(size_of::<virtio_mem::virtio_mem_resp>());
+        let (resp, start, len) = (resp_addr.raw_value(), start.raw_value(), usize_to_u64(len));
+        resp < start.saturating_add(len) && start < resp.saturating_add(resp_len)
+    }
+
     fn handle_unplug_request(
         &mut self,
         range: &RequestedRange,
@@ -396,7 +411,17 @@ impl VirtioMem {
         metrics.unplug_count.inc();
         let _metric = metrics.unplug_agg.record_latency_metrics();
 
-        let response = match self.process_unplug_request(range) {
+        // The response must be written before the slot it lives in is unplugged, which is
+        // impossible if it lies inside the range being unplugged: refuse such a request.
+        let resp_in_range = self
+            .nb_blocks_to_len(range.nb_blocks)
+            .is_ok_and(|len| Self::resp_overlaps(resp_addr, range.addr, len));
+        let result = if resp_in_range {
+            Err(VirtioMemError::InvalidRange(*range))
+        } else {
+            self.process_unplug_request(range)
+        };
+        let response = match result {
             Err(err) => {
                 self.metrics.unplug_fails.inc();
                 error!("virtio-mem: Failed to unplug range: {}", err);
@@ -423,7 +448,14 @@ impl VirtioMem {
             addr: self.guest_address(),
             nb_blocks: self.plugged_blocks.len(),
         };
-        let response = match self.update_range(&range, false) {
+        let range_len = self.plugged_blocks.len() * u64_to_usize(self.config.block_size);
+        let result = if Self::resp_overlaps(resp_addr, range.addr, range_len) {
+            // See `handle_unplug_request`.
+            Err(VirtioMemError::InvalidRange(range))
+        } else {
+            self.update_range(&range, false)
+        };
+        let response = match result {
             Err(err) => {
                 self.metrics.unplug_all_fails.inc();
                 error!("virtio-mem: Failed to unplug all: {}", err);
@@ -460,25 +492,56 @@ impl VirtioMem {
     }
 
     fn process_mem_queue(&mut self) -> Result<(), VirtioMemError> {
-        while let Some(desc) = self.queues[MEM_QUEUE].pop()? {
-            let (req, resp_addr, used_idx) = self.parse_request(&desc)?;
-            debug!("virtio-mem: Request: {:?}", req);
-            // Handle request and write response
-            match req {
-                Request::State(ref range) => self.handle_state_request(range, resp_addr, used_idx),
-                Request::Plug(ref range) => self.handle_plug_request(range, resp_addr, used_idx),
-                Request::Unplug(ref range) => {
-                    self.handle_unplug_request(range, resp_addr, used_idx)
+        // A request that fails does not stop the run: its head is completed with nothing written,
+        // the following requests are still processed and the completions are always published.
+        // The first error is returned at the end.
+        let mut result = Ok(());
+        loop {
+            let desc = match self.queues[MEM_QUEUE].pop() {
+                Ok(Some(desc)) => desc,
+                Ok(None) => break,
+                Err(err) => {
+                    result = result.and(Err(err.into()));
+                    break;
                 }
-                Request::UnplugAll => self.handle_unplug_all_request(resp_addr, used_idx),
-                Request::Unsupported(t) => Err(VirtioMemError::UnknownRequestType(t)),
-            }?;
+            };
+            if let Err(err) = self.process_request(&desc) {
+                result = result.and(Err(err));
+            }
         }
 
         self.queues[MEM_QUEUE].advance_used_ring_idx();
         self.signal_used_queue()?;
 
-        Ok(())
+        result
+    }
+
+    /// Handles one request. On every path the head ends up in the used ring (with nothing
+    /// written when no response could be), except when `add_used` itself fails.
+    fn process_request(&mut self, desc: &DescriptorChain) -> Result<(), VirtioMemError> {
+        let (req, resp_addr, used_idx) = match self.parse_request(desc) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.queues[MEM_QUEUE]
+                    .add_used(desc.index, 0)
+                    .map_err(VirtioMemError::QueueError)?;
+                return Err(err);
+            }
+        };
+        debug!("virtio-mem: Request: {:?}", req);
+        // Handle request and write response
+        match req {
+            Request::State(ref range) => self.handle_state_request(range, resp_addr, used_idx),
+            Request::Plug(ref range) => self.handle_plug_request(range, resp_addr, used_idx),
+            Request::Unplug(ref range) => self.handle_unplug_request(range, resp_addr, used_idx),
+            Request::UnplugAll => self.handle_unplug_all_request(resp_addr, used_idx),
+            Request::Unsupported(t) => {
+                self.queues[MEM_QUEUE]
+                    .add_used(used_idx, 0)
+                    .map_err(VirtioMemError::QueueError)?;
+                Err(VirtioMemError::UnknownRequestType(t))
+            }
+        }
     }
 
     pub(crate) fn process_mem_queue_event(&mut self) {
@@ -1452,5 +1515,230 @@ mod tests {
 
         assert_eq!(th.device().metrics.queue_event_count.count(), 1);
         assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
+    }
+    /// Unveil repro (memory-devices-discard-ffi g2 / cx5): the guest places the UNPLUG response
+    /// descriptor inside the block it is unplugging. The device must not touch the slot after it
+    /// became PROT_NONE; it should reject or answer without crashing the VMM.
+    #[test]
+    fn unveil_unplug_response_inside_unplugged_slot() {
+        let mem_dev = default_virtio_mem();
+        let guest_mem = mem_dev.vm.guest_memory().clone();
+        let mut th = test_helper(mem_dev, &guest_mem);
+        th.device().update_requested_size(1024).unwrap();
+        let addr = th.device().guest_address();
+
+        let resp = emulate_request(
+            &mut th,
+            &guest_mem,
+            Request::Plug(RequestedRange { addr, nb_blocks: 1 }),
+        );
+        assert!(resp.is_ack());
+
+        // Request header in ordinary low guest memory, response descriptor inside block 0.
+        let req_addr = th.data_address();
+        guest_mem
+            .write_obj(
+                virtio_mem::virtio_mem_req::from(Request::Unplug(RequestedRange {
+                    addr,
+                    nb_blocks: 1,
+                })),
+                GuestAddress(req_addr),
+            )
+            .unwrap();
+        let resp_addr = addr.raw_value() + 0x100;
+        th.add_scatter_gather(
+            MEM_QUEUE,
+            &[
+                (0, req_addr, REQ_SIZE, 0),
+                (1, resp_addr, RESP_SIZE, VIRTQ_DESC_F_WRITE),
+            ],
+        );
+
+        // The device refuses the request: the response can't be written once the slot is
+        // unplugged, so nothing is unplugged and an error response is written instead.
+        assert_eq!(th.emulate_for_msec(100).unwrap(), 1);
+        assert_ne!(th.device().plugged_size_mib(), 0);
+        let resp: Response = guest_mem
+            .read_obj::<virtio_mem::virtio_mem_resp>(GuestAddress(resp_addr))
+            .unwrap()
+            .into();
+        assert!(resp.is_error());
+    }
+
+    /// Used-ring `idx` as the guest reads it from guest memory.
+    fn guest_visible_used_idx(th: &mut VirtioTestHelper<VirtioMem>, mem: &GuestMemoryMmap) -> u16 {
+        let addr = th.device().queues[MEM_QUEUE].config.used_ring_address;
+        mem.read_obj::<u16>(addr.unchecked_add(2)).unwrap()
+    }
+
+    // g9 / cx13: a valid State request is answered (response written, add_used), then a
+    // second request is unsupported. process_mem_queue returns early with `?`, skipping
+    // advance_used_ring_idx, so the guest never sees the completed first request.
+    #[test]
+    fn repro_g9_cx13_completed_response_unpublished_after_malformed_request() {
+        let mem_dev = default_virtio_mem();
+        let guest_mem = mem_dev.vm.guest_memory().clone();
+        let mut th = test_helper(mem_dev, &guest_mem);
+        th.device().update_requested_size(1024).unwrap();
+        let addr = th.device().guest_address();
+
+        th.add_desc_chain(
+            MEM_QUEUE,
+            0,
+            &[(0, REQ_SIZE, 0), (1, RESP_SIZE, VIRTQ_DESC_F_WRITE)],
+        );
+        guest_mem
+            .write_obj(
+                virtio_mem::virtio_mem_req::from(Request::State(RequestedRange {
+                    addr,
+                    nb_blocks: 1,
+                })),
+                th.desc_address(MEM_QUEUE, 0),
+            )
+            .unwrap();
+        th.add_desc_chain(
+            MEM_QUEUE,
+            256,
+            &[(2, REQ_SIZE, 0), (3, RESP_SIZE, VIRTQ_DESC_F_WRITE)],
+        );
+        guest_mem
+            .write_obj(
+                virtio_mem::virtio_mem_req::from(Request::Unsupported(999)),
+                th.desc_address(MEM_QUEUE, 2),
+            )
+            .unwrap();
+        th.emulate_for_msec(100).unwrap();
+
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
+        // The first response was written to guest memory...
+        let resp: Response = guest_mem
+            .read_obj::<virtio_mem::virtio_mem_resp>(th.desc_address(MEM_QUEUE, 1))
+            .unwrap()
+            .into();
+        assert!(resp.is_ack());
+        // ...and must be visible to the guest through the used ring.
+        assert!(
+            guest_visible_used_idx(&mut th, &guest_mem) >= 1,
+            "completed request not published: used.idx == 0"
+        );
+    }
+
+    // g9 / cx12: the only request is unsupported; its head is popped and never answered.
+    #[test]
+    fn repro_g9_cx12_malformed_request_head_never_answered() {
+        let mem_dev = default_virtio_mem();
+        let guest_mem = mem_dev.vm.guest_memory().clone();
+        let mut th = test_helper(mem_dev, &guest_mem);
+
+        th.add_desc_chain(
+            MEM_QUEUE,
+            0,
+            &[(0, REQ_SIZE, 0), (1, RESP_SIZE, VIRTQ_DESC_F_WRITE)],
+        );
+        guest_mem
+            .write_obj(
+                virtio_mem::virtio_mem_req::from(Request::Unsupported(999)),
+                th.desc_address(MEM_QUEUE, 0),
+            )
+            .unwrap();
+        th.emulate_for_msec(100).unwrap();
+
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
+        assert_eq!(
+            guest_visible_used_idx(&mut th, &guest_mem),
+            1,
+            "popped head of malformed request never returned in the used ring"
+        );
+    }
+
+    /// A guest-chosen response address outside guest memory must not leave a request applied with
+    /// no used-ring completion for the guest.
+    #[test]
+    fn test_plug_unwritable_response_still_completes_request() {
+        let mem_dev = default_virtio_mem();
+        let guest_mem = mem_dev.vm.guest_memory().clone();
+        let mut th = test_helper(mem_dev, &guest_mem);
+        th.device().update_requested_size(1024).unwrap();
+        let addr = th.device().guest_address();
+
+        th.add_desc_chain(
+            MEM_QUEUE,
+            0,
+            &[(0, REQ_SIZE, 0), (1, RESP_SIZE, VIRTQ_DESC_F_WRITE)],
+        );
+        let req_addr = th.desc_address(MEM_QUEUE, 0);
+        guest_mem
+            .write_obj(
+                virtio_mem::virtio_mem_req::from(Request::Plug(RequestedRange {
+                    addr,
+                    nb_blocks: 1,
+                })),
+                req_addr,
+            )
+            .unwrap();
+        // Descriptor table is at guest address 0 (queue 0); point descriptor 1's `addr` outside
+        // guest memory. The device only checks the flag and length of the response descriptor.
+        guest_mem
+            .write_obj(0x7fff_0000_0000_u64, GuestAddress(16))
+            .unwrap();
+        assert_eq!(th.emulate_for_msec(100).unwrap(), 1);
+
+        let applied = th.device().plugged_size_mib() != 0;
+        let completed = th.device().queues[MEM_QUEUE].next_used.0;
+        assert!(applied, "test setup: the plug request was not applied");
+        assert_eq!(
+            completed,
+            1,
+            "plug applied (plugged_size_mib={}) but no used entry was published",
+            th.device().plugged_size_mib()
+        );
+    }
+
+    /// A malformed request in the middle of a batch must not stop the queue run: the completed
+    /// response before it must be published and the request after it must be processed.
+    #[test]
+    fn test_malformed_request_does_not_abandon_batch() {
+        let mem_dev = default_virtio_mem();
+        let guest_mem = mem_dev.vm.guest_memory().clone();
+        let mut th = test_helper(mem_dev, &guest_mem);
+        th.device().update_requested_size(1024).unwrap();
+        let addr = th.device().guest_address();
+        let state = |nb_blocks| {
+            virtio_mem::virtio_mem_req::from(Request::State(RequestedRange { addr, nb_blocks }))
+        };
+
+        // good, malformed (response descriptor missing), good
+        th.add_desc_chain(
+            MEM_QUEUE,
+            0,
+            &[(0, REQ_SIZE, 0), (1, RESP_SIZE, VIRTQ_DESC_F_WRITE)],
+        );
+        guest_mem
+            .write_obj(state(1), th.desc_address(MEM_QUEUE, 0))
+            .unwrap();
+        th.add_desc_chain(MEM_QUEUE, 100, &[(2, REQ_SIZE, 0)]);
+        th.add_desc_chain(
+            MEM_QUEUE,
+            200,
+            &[(3, REQ_SIZE, 0), (4, RESP_SIZE, VIRTQ_DESC_F_WRITE)],
+        );
+        guest_mem
+            .write_obj(state(1), th.desc_address(MEM_QUEUE, 3))
+            .unwrap();
+
+        assert_eq!(th.emulate_for_msec(100).unwrap(), 1);
+
+        assert_eq!(th.device().metrics.queue_event_fails.count(), 1);
+        // The first (completed) and third (valid) requests must both be visible to the guest.
+        assert_eq!(
+            guest_visible_used_idx(&mut th, &guest_mem),
+            3,
+            "completed responses were not published"
+        );
+        assert_eq!(
+            th.device().queues[MEM_QUEUE].next_avail.0,
+            3,
+            "request after the malformed one was never popped"
+        );
     }
 }
