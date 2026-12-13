@@ -1426,6 +1426,57 @@ pub(crate) mod tests {
         assert_eq!(bar_addr(&vmm, "block1"), first_addr);
     }
 
+    /// A forced detach whose KVM ioeventfd deassign fails (the host may fail any syscall) returns
+    /// an error. The device must then still be known to the manager (so the operator can retry,
+    /// list or snapshot it), or be fully torn down: unsubscribed from the event loop and with its
+    /// BAR range released from the MMIO bus. It must not be dropped from the map while the event
+    /// loop still drives its virtio device and the BAR range stays claimed.
+    #[test]
+    fn test_failed_force_detach_leaves_no_unmapped_live_device() {
+        let mut evt_manager = EventManager::new().unwrap();
+        let mut vmm = default_vmm_with_hotplug_ports(2);
+        let f = TempFile::new().unwrap();
+        let cfg = HotplugDeviceConfig::Block(make_hotplug_block_cfg("block0", &f, false));
+        vmm.hotplug_device(cfg, &mut evt_manager).unwrap();
+
+        let device_id = (VirtioDeviceType::Block, "block0".to_string());
+        let (bar_addr, sub_id) = {
+            let dev = pci_devices(&vmm.device_manager)
+                .get_virtio_device(VirtioDeviceType::Block, "block0")
+                .unwrap()
+                .clone();
+            let dev = dev.lock().unwrap();
+            // Make the next deassign fail with ENOENT: drop the ioeventfds behind the manager's back.
+            dev.unregister_notification_ioevents(vmm.vm.as_kvm().unwrap())
+                .unwrap();
+            (dev.bar_address(), dev.sub_id.expect("subscribed on attach"))
+        };
+
+        let res = vmm.hot_unplug_device(device_id.clone(), &mut evt_manager, true);
+        assert!(res.is_err(), "detach was expected to fail: {res:?}");
+
+        let in_map = pci_devices(&vmm.device_manager)
+            .virtio_devices
+            .contains_key(&device_id);
+        let subscribed = evt_manager.subscriber_mut(sub_id).is_ok();
+        let bar_claimed = vmm
+            .vm
+            .as_kvm()
+            .unwrap()
+            .common
+            .mmio_bus
+            .remove(
+                bar_addr,
+                crate::devices::virtio::transport::pci::device::CAPABILITY_BAR_SIZE,
+            )
+            .is_ok();
+        assert!(
+            in_map || (!subscribed && !bar_claimed),
+            "failed detach left an orphan: in_map={in_map}, still subscribed to the event loop=\
+             {subscribed}, BAR {bar_addr:#x} still claimed on the MMIO bus={bar_claimed}"
+        );
+    }
+
     #[test]
     fn test_unplug_marks_used_rings_dirty() {
         use vm_memory::GuestMemoryBackend;

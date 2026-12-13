@@ -290,22 +290,29 @@ impl PciDevices {
             .expect("Poisoned lock")
             .remove_device(sbdf.device());
 
+        // The device is already out of the device map and off the PCI bus, so from here on the
+        // teardown must run to the end even when a step fails. Otherwise the device would stay
+        // subscribed to the event loop and keep its BAR range claimed with no way to retry.
+        // Remember the first error and report it once everything has been released.
+        let mut first_error = None;
+
         // Next operations of removing device from mmio_bus and pci_bus need to wait for any other
         // user of the device to finish. This requires us to not hold the lock for the device in
         // case someone will try to access the device while we are in these several lines of code.
         let (bar_addr, sub_id) = {
             let pci_device = pci_device_arc.lock().expect("Poisoned lock");
 
-            pci_device
-                .unregister_notification_ioevents(vm)
-                .map_err(PciManagerError::Kvm)?;
+            if let Err(err) = pci_device.unregister_notification_ioevents(vm) {
+                warn!("Failed to unregister notification ioevents of {device_id:?}: {err}");
+                first_error.get_or_insert(PciManagerError::Kvm(err));
+            }
             (pci_device.bar_address(), pci_device.sub_id)
         };
 
-        vm.common
-            .mmio_bus
-            .remove(bar_addr, CAPABILITY_BAR_SIZE)
-            .map_err(PciManagerError::Bus)?;
+        if let Err(err) = vm.common.mmio_bus.remove(bar_addr, CAPABILITY_BAR_SIZE) {
+            warn!("Failed to remove the BAR of {device_id:?} from the MMIO bus: {err}");
+            first_error.get_or_insert(PciManagerError::Bus(err));
+        }
 
         if let Some(sub_id) = sub_id
             && event_manager.remove_subscriber(sub_id).is_err()
@@ -328,7 +335,7 @@ impl PciDevices {
         // this function returns.
         assert_eq!(Arc::strong_count(&pci_device_arc), 1);
 
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Ask the guest to release a device.
