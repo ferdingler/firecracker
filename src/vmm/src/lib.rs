@@ -524,6 +524,16 @@ impl Vmm {
             ));
         }
 
+        // The instance state alone is not enough: a debugger can resume a single vCPU under an
+        // API pause. Refuse before any device is quiesced by the save.
+        if let Some(kvm_vm) = self.vm.as_kvm()
+            && !kvm_vm.all_vcpus_paused()
+        {
+            return Err(MicrovmStateError::NotAllowed(
+                "snapshot requires all vCPUs to be paused".into(),
+            ));
+        }
+
         if self.reset_incomplete {
             return Err(MicrovmStateError::NotAllowed(
                 "an in-place reset failed part way: reset or mark again before a snapshot".into(),
