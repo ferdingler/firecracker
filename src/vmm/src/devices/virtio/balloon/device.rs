@@ -413,29 +413,33 @@ impl Balloon {
                             MAX_PAGES_IN_DESC
                         );
 
-                        // Skip descriptor.
-                        continue;
-                    }
-                    // Break loop if `pfn_buffer` will be overrun by adding all pfns from current
-                    // desc.
-                    if MAX_PAGE_COMPACT_BUFFER - pfn_buffer_idx < len / SIZE_OF_U32 {
-                        queue.undo_pop();
-                        break;
-                    }
+                        // The head is still returned below, without reading its PFNs.
+                    } else {
+                        // Break loop if `pfn_buffer` will be overrun by adding all pfns from current
+                        // desc.
+                        if MAX_PAGE_COMPACT_BUFFER - pfn_buffer_idx < len / SIZE_OF_U32 {
+                            queue.undo_pop();
+                            break;
+                        }
 
-                    // This is safe, `len` was validated above.
-                    for index in (0..len).step_by(SIZE_OF_U32) {
-                        let addr = head
-                            .addr
-                            .checked_add(index as u64)
-                            .ok_or(BalloonError::MalformedDescriptor)?;
+                        // This is safe, `len` was validated above.
+                        let head_pfn_start = pfn_buffer_idx;
+                        for index in (0..len).step_by(SIZE_OF_U32) {
+                            let page_frame_number = head
+                                .addr
+                                .checked_add(index as u64)
+                                .and_then(|addr| mem.read_obj::<u32>(addr).ok());
+                            let Some(page_frame_number) = page_frame_number else {
+                                // Return the head as a bad request, dropping its PFNs, so the
+                                // descriptors completed so far are still published.
+                                error!("balloon: inflate descriptor is not readable, skipping.");
+                                pfn_buffer_idx = head_pfn_start;
+                                break;
+                            };
 
-                        let page_frame_number = mem
-                            .read_obj::<u32>(addr)
-                            .map_err(|_| BalloonError::MalformedDescriptor)?;
-
-                        self.pfn_buffer[pfn_buffer_idx] = page_frame_number;
-                        pfn_buffer_idx += 1;
+                            self.pfn_buffer[pfn_buffer_idx] = page_frame_number;
+                            pfn_buffer_idx += 1;
+                        }
                     }
                 }
 
@@ -505,21 +509,25 @@ impl Balloon {
                 self.signal_used_queue(STATS_INDEX)?;
             }
 
+            // Hold onto the descriptor before reading it, so that the stats request/response
+            // protocol is preserved even if the buffer is oversized or unreadable and
+            // trigger_stats_update can return it to the guest later.
+            self.stats_desc_index = Some(head.index);
+
             // Reject oversized descriptors to prevent a guest from causing
             // excessive iteration on the VMM event loop.
-            // We still hold onto the descriptor (via stats_desc_index below)
-            // so that the stats request/response protocol is preserved and
-            // trigger_stats_update can return it to the guest later.
             if head.len > MAX_STATS_DESC_LEN {
                 warn!(
                     "balloon: stats descriptor too large: {} > {}, skipping",
                     head.len, MAX_STATS_DESC_LEN
                 );
-                self.stats_desc_index = Some(head.index);
                 continue;
             }
 
-            for index in (0..head.len).step_by(SIZE_OF_STAT) {
+            // Only whole stats are read: a trailing partial stat would extend past the
+            // descriptor.
+            for stat_idx in 0..head.len / u32::try_from(SIZE_OF_STAT).unwrap() {
+                let index = stat_idx * u32::try_from(SIZE_OF_STAT).unwrap();
                 // Read the address at position `index`. The only case
                 // in which this fails is if there is overflow,
                 // in which case this descriptor is malformed,
@@ -533,8 +541,6 @@ impl Balloon {
                     .map_err(|_| BalloonError::MalformedDescriptor)?;
                 self.latest_stats.update_with_stat(&stat, &self.metrics);
             }
-
-            self.stats_desc_index = Some(head.index);
         }
 
         Ok(())
@@ -838,6 +844,10 @@ impl Balloon {
             return Err(BalloonError::HintingNotEnabled);
         }
 
+        // Consume what the guest already posted, so that a STOP queued for the previous run is
+        // not taken as the end of the run started here.
+        self.process_free_page_hinting_queue()?;
+
         let mut cmd_id = self.hinting_state.last_cmd_id.wrapping_add(1);
         // 0 and 1 are reserved and cannot be used to start a hinting run
         if cmd_id <= 1 {
@@ -939,6 +949,7 @@ impl VirtioDevice for Balloon {
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
+        const ACTUAL_PAGES_OFFSET: usize = std::mem::offset_of!(ConfigSpace, actual_pages);
         let config_space_bytes = self.config_space.as_mut_slice();
         let start = usize::try_from(offset).ok();
         let end = start.and_then(|s| s.checked_add(data.len()));
@@ -955,7 +966,14 @@ impl VirtioDevice for Balloon {
             return;
         };
 
-        dst.copy_from_slice(data);
+        // The driver may only write `actual_pages`: `num_pages` and `free_page_hint_cmd_id` are
+        // owned by the host.
+        let (start, end) = (start.unwrap(), end.unwrap());
+        let writable = ACTUAL_PAGES_OFFSET..ACTUAL_PAGES_OFFSET + SIZE_OF_U32;
+        let (from, to) = (start.max(writable.start), end.min(writable.end));
+        if from < to {
+            dst[from - start..to - start].copy_from_slice(&data[from - start..to - start]);
+        }
     }
 
     fn activate(
@@ -1248,10 +1266,16 @@ pub(crate) mod tests {
     fn test_virtio_write_config() {
         let mut balloon = Balloon::new(0, true, 0, false, false).unwrap();
 
+        // The driver may only write `actual_pages`: the host-owned fields are unchanged.
         let expected_config_space: [u8; BALLOON_CONFIG_SPACE_SIZE] = [
-            0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
-        balloon.write_config(0, &expected_config_space);
+        balloon.write_config(
+            0,
+            &[
+                0xff, 0xff, 0xff, 0xff, 0x00, 0x50, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+            ],
+        );
 
         let mut actual_config_space = [0u8; BALLOON_CONFIG_SPACE_SIZE];
         balloon.read_config(0, &mut actual_config_space);
@@ -1284,10 +1308,16 @@ pub(crate) mod tests {
         balloon.set_queue(balloon.free_page_hinting_idx(), infq.create_queue());
         balloon.activate(mem.clone(), interrupt).unwrap();
 
+        // The driver may only write `actual_pages`: the host-owned fields are unchanged.
         let expected_config_space: [u8; BALLOON_CONFIG_SPACE_SIZE] = [
-            0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
-        balloon.write_config(0, &expected_config_space);
+        balloon.write_config(
+            0,
+            &[
+                0xff, 0xff, 0xff, 0xff, 0x00, 0x50, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+            ],
+        );
 
         let mut actual_config_space = [0u8; BALLOON_CONFIG_SPACE_SIZE];
         balloon.read_config(0, &mut actual_config_space);
@@ -1297,7 +1327,7 @@ pub(crate) mod tests {
         balloon.start_hinting(Default::default()).unwrap();
 
         let expected_config_space: [u8; BALLOON_CONFIG_SPACE_SIZE] = [
-            0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
         ];
         let mut actual_config_space = [0u8; BALLOON_CONFIG_SPACE_SIZE];
         balloon.read_config(0, &mut actual_config_space);
@@ -1307,7 +1337,7 @@ pub(crate) mod tests {
         balloon.stop_hinting().unwrap();
 
         let expected_config_space: [u8; BALLOON_CONFIG_SPACE_SIZE] = [
-            0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
         ];
         let mut actual_config_space = [0u8; BALLOON_CONFIG_SPACE_SIZE];
         balloon.read_config(0, &mut actual_config_space);
@@ -1317,7 +1347,7 @@ pub(crate) mod tests {
         balloon.start_hinting(Default::default()).unwrap();
 
         let expected_config_space: [u8; BALLOON_CONFIG_SPACE_SIZE] = [
-            0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
         ];
         let mut actual_config_space = [0u8; BALLOON_CONFIG_SPACE_SIZE];
         balloon.read_config(0, &mut actual_config_space);
@@ -1449,6 +1479,31 @@ pub(crate) mod tests {
                 assert_eq!(mem.read_obj::<u8>(GuestAddress((1 << 12) + i)).unwrap(), 0);
             }
         }
+    }
+
+    // Repro mdd-g4/cx7: an inflate descriptor whose page count exceeds MAX_PAGES_IN_DESC must
+    // still be returned on the used ring (like the other malformed inflate descriptors).
+    #[test]
+    fn repro_inflate_bogus_count_not_returned() {
+        let mut balloon = Balloon::new(0, true, 0, false, false).unwrap();
+        let mem = default_mem();
+        let interrupt = default_interrupt();
+        let infq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        balloon.set_queue(INFLATE_INDEX, infq.create_queue());
+        balloon.set_queue(DEFLATE_INDEX, infq.create_queue());
+        balloon.activate(mem.clone(), interrupt).unwrap();
+
+        let len = u32::try_from((MAX_PAGES_IN_DESC + 1) * SIZE_OF_U32).unwrap();
+        set_request(&infq, 0, 0x1000, len, VIRTQ_DESC_F_NEXT);
+        balloon.queue_evts[INFLATE_INDEX].write(1).unwrap();
+        balloon.process_inflate_queue_event().unwrap();
+
+        // Intended: the head is acknowledged. Actual: used.idx stays 0, head is lost.
+        assert_eq!(
+            infq.used.idx.get(),
+            1,
+            "bogus-count inflate descriptor was skipped without add_used"
+        );
     }
 
     #[test]
@@ -2001,11 +2056,15 @@ pub(crate) mod tests {
         assert_eq!(balloon.actual_pages(), 0x1234);
         assert_eq!(balloon.size_mb(), 16);
 
-        // Update fields through the config space.
+        // The driver can update only `actual_pages` through the config space.
         let expected_config = vec![0x44, 0x33, 0x22, 0x11, 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0];
         balloon.write_config(0, &expected_config);
-        assert_eq!(balloon.num_pages(), 0x1122_3344);
+        assert_eq!(balloon.num_pages(), 0x1000);
         assert_eq!(balloon.actual_pages(), 0x1234_5678);
+        // A write straddling the field edges only changes the bytes inside it.
+        balloon.write_config(6, &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(balloon.actual_pages(), 0xbbaa_5678);
+        assert_eq!(balloon.num_pages(), 0x1000);
     }
 
     /// Test that process_stats_queue holds oversized descriptors without
@@ -2073,5 +2132,181 @@ pub(crate) mod tests {
                 tc.stats_updated,
             );
         }
+    }
+
+    /// g16: a guest driver writing config space through the MMIO transport must not change the
+    /// host-owned `num_pages` or `free_page_hint_cmd_id` fields (virtio-balloon: driver read-only).
+    #[test]
+    fn repro_g16_guest_cannot_write_host_owned_config() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::devices::virtio::device_status;
+        use crate::devices::virtio::transport::mmio::MmioTransport;
+        use crate::vstate::bus::BusDevice;
+
+        let mut balloon = Balloon::new(16, true, 0, true, false).unwrap();
+        let host_pages = balloon.num_pages();
+        let mut before = [0u8; BALLOON_CONFIG_SPACE_SIZE];
+        balloon.read_config(0, &mut before);
+        let dev = Arc::new(Mutex::new(balloon));
+        let irq = Arc::new(crate::devices::virtio::transport::mmio::IrqTrigger::new());
+        let mut t = MmioTransport::new(default_mem(), irq, dev.clone(), false);
+        t.device_status = device_status::ACKNOWLEDGE | device_status::DRIVER;
+
+        // Guest writes num_pages (bytes 0..4) and free_page_hint_cmd_id (bytes 8..12).
+        t.write(0, 0x100, &0xdead_beefu32.to_le_bytes());
+        t.write(0, 0x108, &0x1234_5678u32.to_le_bytes());
+
+        let d = dev.lock().unwrap();
+        let mut after = [0u8; BALLOON_CONFIG_SPACE_SIZE];
+        d.read_config(0, &mut after);
+        assert_eq!(
+            d.num_pages(),
+            host_pages,
+            "guest overwrote num_pages: {after:02x?}"
+        );
+        assert_eq!(
+            after[8..12],
+            before[8..12],
+            "guest overwrote free_page_hint_cmd_id: {after:02x?}"
+        );
+        assert_eq!(
+            d.hinting_state.host_cmd,
+            u32::from_le_bytes(after[8..12].try_into().unwrap())
+        );
+    }
+
+    /// g18/cx24: a stats descriptor whose length is not a multiple of
+    /// SIZE_OF_STAT must not make the device read guest memory past the
+    /// end of the descriptor.
+    #[test]
+    fn test_stats_queue_len_not_multiple_of_stat_size() {
+        let stat_addr: u64 = 0x1000;
+        // One full stat plus 5 bytes of a second one.
+        let desc_len: u32 = u32::try_from(SIZE_OF_STAT).unwrap() + 5;
+
+        let mut balloon = Balloon::new(0, true, 1, false, false).unwrap();
+        let mem = default_mem();
+        let statsq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        balloon.set_queue(INFLATE_INDEX, statsq.create_queue());
+        balloon.set_queue(DEFLATE_INDEX, statsq.create_queue());
+        balloon.set_queue(STATS_INDEX, statsq.create_queue());
+        balloon.activate(mem.clone(), default_interrupt()).unwrap();
+
+        // Stat 0 lies fully inside the descriptor.
+        mem.write_obj::<BalloonStat>(
+            BalloonStat {
+                tag: VIRTIO_BALLOON_S_SWAP_OUT,
+                val: 0x1,
+            },
+            GuestAddress(stat_addr),
+        )
+        .unwrap();
+        // A MEMFREE stat that starts inside the descriptor (offset 10) but ends
+        // 5 bytes after the descriptor's last byte.
+        mem.write_obj::<BalloonStat>(
+            BalloonStat {
+                tag: VIRTIO_BALLOON_S_MEMFREE,
+                val: 0xBEEF_BEEF_BEEF_BEEF,
+            },
+            GuestAddress(stat_addr + SIZE_OF_STAT as u64),
+        )
+        .unwrap();
+
+        set_request(&statsq, 0, stat_addr, desc_len, VIRTQ_DESC_F_NEXT);
+        balloon.queue_event(STATS_INDEX).unwrap().write(1).unwrap();
+        balloon.process_stats_queue_event().unwrap();
+
+        assert_eq!(balloon.latest_stats.swap_out, Some(1));
+        assert_eq!(
+            balloon.latest_stats.free_memory, None,
+            "device consumed a stat that extends past the {desc_len}-byte descriptor"
+        );
+    }
+    // Unveil repro balloon-mem-vhost-user-lifecycle/G1: the guest finishes run A and posts STOP on
+    // the hinting queue; before the VMM thread drains the queue, the operator starts run B. The
+    // STOP belongs to run A and must not end run B.
+    #[test]
+    fn test_hinting_stale_stop_cancels_new_run() {
+        let mem = create_virtio_mem();
+        let mut ht = HintingTestHelper::new(&mem);
+
+        ht.start_hinting(None);
+        let run_a = ht.th.device().get_hinting_status().unwrap().host_cmd;
+
+        // Guest posts STOP for run A (available ring only, not yet processed).
+        ht.mem
+            .write_obj(FREE_PAGE_HINT_STOP, GuestAddress::new(ht.safe_addr))
+            .unwrap();
+        ht.th
+            .add_scatter_gather(ht.hinting_idx, &[(0, ht.safe_addr, 4, VIRTQ_DESC_F_WRITE)]);
+
+        // Operator starts run B (API handler runs on the VMM thread before the queue event).
+        // The helper is not used: starting also publishes the drained STOP to the guest.
+        ht.th.device().start_hinting(Default::default()).unwrap();
+        let run_b = ht.th.device().get_hinting_status().unwrap().host_cmd;
+        assert_ne!(run_a, run_b);
+
+        ht.th.device().process_free_page_hinting_queue().unwrap();
+
+        let host_cmd = ht.th.device().get_hinting_status().unwrap().host_cmd;
+        assert_eq!(
+            host_cmd, run_b,
+            "run B (cmd {run_b}) was ended by a STOP posted for run A; host_cmd={host_cmd}"
+        );
+    }
+
+    /// g17/cx23: a stats buffer whose address is outside guest memory (guest-chosen) makes
+    /// process_stats_queue return early after pop(), dropping the descriptor. Like the
+    /// oversized case, the descriptor should be held so the timer can return it.
+    #[test]
+    fn test_stats_queue_unreadable_descriptor_is_held() {
+        let mut balloon = Balloon::new(0, true, 1, false, false).unwrap();
+        let mem = default_mem();
+        let statsq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        balloon.set_queue(INFLATE_INDEX, statsq.create_queue());
+        balloon.set_queue(DEFLATE_INDEX, statsq.create_queue());
+        balloon.set_queue(STATS_INDEX, statsq.create_queue());
+        balloon.activate(mem.clone(), default_interrupt()).unwrap();
+
+        // Address far beyond guest memory.
+        set_request(
+            &statsq,
+            0,
+            0x7fff_0000_0000,
+            u32::try_from(SIZE_OF_STAT).unwrap(),
+            VIRTQ_DESC_F_NEXT,
+        );
+        balloon.queue_event(STATS_INDEX).unwrap().write(1).unwrap();
+        let res = balloon.process_stats_queue_event();
+        println!("process_stats_queue_event -> {res:?}");
+
+        assert!(
+            balloon.stats_desc_index.is_some(),
+            "unreadable stats descriptor was popped and dropped: neither held nor returned \
+             (result {res:?}); trigger_stats_update will log 'missing descriptor' every interval"
+        );
+    }
+
+    /// A descriptor whose PFN list cannot be read is returned as a bad request and does not
+    /// stop the heads completed before it from being published.
+    #[test]
+    fn test_inflate_pfn_read_failure_publishes_completed() {
+        let mut balloon = Balloon::new(0, true, 0, false, false).unwrap();
+        let mem = default_mem();
+        let infq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        balloon.set_queue(INFLATE_INDEX, infq.create_queue());
+        balloon.set_queue(DEFLATE_INDEX, infq.create_queue());
+        balloon.activate(mem.clone(), default_interrupt()).unwrap();
+
+        let len = u32::try_from(SIZE_OF_U32).unwrap();
+        mem.write_obj::<u32>(0x1, GuestAddress(0x3000)).unwrap();
+        set_request(&infq, 0, 0x3000, len, VIRTQ_DESC_F_NEXT);
+        // Outside of guest memory.
+        set_request(&infq, 1, 0x7fff_0000_0000, len, VIRTQ_DESC_F_NEXT);
+        balloon.queue_evts[INFLATE_INDEX].write(1).unwrap();
+        balloon.process_inflate_queue_event().unwrap();
+
+        assert_eq!(infq.used.idx.get(), 2);
     }
 }

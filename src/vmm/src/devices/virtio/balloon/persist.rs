@@ -185,6 +185,8 @@ impl Persist<'_> for Balloon {
             free_page_hint_cmd_id: FREE_PAGE_HINT_DONE,
         };
         balloon.hinting_state = state.hinting_state;
+        // Keep the host's view of the command in step with the config space above.
+        balloon.hinting_state.host_cmd = FREE_PAGE_HINT_DONE;
 
         if state.virtio_state.activated && balloon.stats_enabled() {
             // Restore the stats descriptor.
@@ -252,5 +254,19 @@ mod tests {
         );
         assert_eq!(restored_balloon.stats_desc_index, balloon.stats_desc_index);
         assert_eq!(restored_balloon.latest_stats, balloon.latest_stats);
+    }
+
+    #[test]
+    fn test_restore_host_cmd_matches_config_space() {
+        let mut balloon = Balloon::new(0, true, 0, true, false).unwrap();
+        balloon.hinting_state.host_cmd = 7;
+        let state = balloon.save();
+        let restored =
+            Balloon::restore(BalloonConstructorArgs { mem: default_mem() }, &state).unwrap();
+        assert_eq!(restored.hinting_state.host_cmd, FREE_PAGE_HINT_DONE);
+        assert_eq!(
+            restored.config_space.free_page_hint_cmd_id,
+            restored.hinting_state.host_cmd
+        );
     }
 }
