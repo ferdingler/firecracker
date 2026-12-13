@@ -87,6 +87,10 @@ pub struct PciRootPort {
     link_status: u16,
     secondary_bus: u8,
     removal_requested: bool,
+    /// The guest was not notified of the pending removal request because it had not enabled
+    /// hot-plug interrupts. A repeated request is then delivered instead of dropped. Not part
+    /// of the snapshot state: a restored port treats the request as delivered.
+    removal_unnotified: bool,
     completion: Arc<HotplugCompletion>,
 }
 
@@ -183,6 +187,7 @@ impl PciRootPort {
             link_status: 0,
             secondary_bus,
             removal_requested: false,
+            removal_unnotified: false,
             completion,
         }
     }
@@ -207,6 +212,7 @@ impl PciRootPort {
             link_status: state.link_status,
             secondary_bus: state.secondary_bus,
             removal_requested: state.removal_requested,
+            removal_unnotified: false,
             completion,
         })
     }
@@ -309,15 +315,17 @@ impl PciRootPort {
     pub fn request_unplug(&mut self) {
         // Pressing the Attention Button again while the guest is handling the
         // first press makes Linux's pciehp driver cancel the removal.
-        if self.removal_requested {
+        if self.removal_requested && !self.removal_unnotified {
             return;
         }
 
         self.removal_requested = true;
         self.slot_status |= PCI_EXP_SLTSTA_ABP;
         if self.must_inject_irq(PCI_EXP_SLTSTA_ABP) {
+            self.removal_unnotified = false;
             self.inject_irq();
         } else {
+            self.removal_unnotified = true;
             warn!("bus {}: device unplug request ignored", self.secondary_bus);
         }
     }
@@ -325,6 +333,7 @@ impl PciRootPort {
     /// Signal to the guest that slot is now empty.
     pub fn eject(&mut self) {
         self.removal_requested = false;
+        self.removal_unnotified = false;
         self.link_status &= !LINK_STATUS_UP;
         self.slot_status &= !PCI_EXP_SLTSTA_PDS;
         self.slot_status |= PCI_EXP_SLTSTA_PDC | PCI_EXP_SLTSTA_DLLSC;
@@ -393,6 +402,7 @@ impl PciDevice for PciRootPort {
             let removal_acked = self.write_slot_dword(offset, data);
             if self.removal_requested && removal_acked {
                 self.removal_requested = false;
+                self.removal_unnotified = false;
                 self.completion
                     .acked_buses
                     .fetch_or(1 << self.secondary_bus, Ordering::Release);
@@ -670,6 +680,53 @@ mod tests {
         // off.
         rp.write_config_register(reg, 0, &PCI_EXP_SLTCTL_PWR_IND_OFF.to_le_bytes());
         assert_eq!(completion.acked_buses.load(Ordering::Relaxed), 1 << 7);
+    }
+
+    /// A graceful unplug requested before the guest armed hot-plug interrupts is
+    /// never delivered, and the retry after the guest arms them is dropped
+    /// because `removal_requested` is still latched.
+    #[test]
+    fn test_unplug_requested_before_hpie_can_be_retried() {
+        let completion = Arc::new(HotplugCompletion::new().unwrap());
+        let mut rp = PciRootPort::new(
+            PciSBDF::new(0, 0, 1, 0),
+            7,
+            new_msix_vectors(),
+            0x1_0000_0000,
+            completion.clone(),
+        );
+        let reg = rp.slot_reg_idx();
+        let status = |rp: &mut PciRootPort| (rp.read_config_register(reg) >> 16) as u16;
+        let took_irq = |rp: &PciRootPort| {
+            let mut config = rp.msix_config.lock().unwrap();
+            let pending = config.pba_entries[0] & 1 != 0;
+            config.set_pba_bit(0, true);
+            pending
+        };
+
+        // Guest has not enabled HPIE yet (early boot): the API call is accepted
+        // and latches ABP, but no interrupt can be raised.
+        rp.plug();
+        rp.request_unplug();
+        assert!(!took_irq(&rp));
+
+        // The guest driver probes the port: it clears stale Slot Status bits
+        // (as Linux pciehp does in pcie_init) and then arms the notifications.
+        rp.write_config_register(reg, 2, &0xffffu16.to_le_bytes());
+        assert_eq!(status(&mut rp) & PCI_EXP_SLTSTA_ABP, 0);
+        let ctl = PCI_EXP_SLTCTL_HPIE | PCI_EXP_SLTCTL_ABPE;
+        rp.write_config_register(reg, 0, &ctl.to_le_bytes());
+
+        // The operator retries the graceful removal. The guest never saw the
+        // first press, so this one must reach it (ABP set or interrupt raised).
+        rp.request_unplug();
+        let reached_guest = status(&mut rp) & PCI_EXP_SLTSTA_ABP != 0 || took_irq(&rp);
+        assert!(
+            reached_guest,
+            "retried graceful unplug was swallowed: removal_requested={} but the guest has \
+             no pending attention-button event",
+            rp.removal_requested
+        );
     }
 
     #[test]
