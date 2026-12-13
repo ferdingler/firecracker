@@ -9,11 +9,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
-use vm_memory::{Address, GuestMemoryBackend, GuestMemoryError};
+use vm_memory::{Address, Bytes, GuestMemoryBackend, GuestMemoryError};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::overlay::Overlay;
-use crate::devices::virtio::block::virtio::io::RequestError;
+use crate::devices::virtio::block::virtio::io::{FileEngineOk, RequestError, RequestOk};
 use crate::devices::virtio::block::virtio::{IO_URING_NUM_ENTRIES, PendingRequest};
 use crate::io_uring::SQueueError;
 use crate::io_uring::operation::{Cqe, OpCode, Operation};
@@ -343,7 +343,7 @@ impl AsyncFileEngine {
         addr: GuestAddress,
         count: u32,
         req: PendingRequest,
-    ) -> Result<(), RequestError<AsyncIoError>> {
+    ) -> Result<FileEngineOk, RequestError<AsyncIoError>> {
         let buf = match mem.get_slice(addr, count as usize) {
             Ok(slice) => slice.ptr_guard_mut().as_ptr(),
             Err(err) => {
@@ -370,6 +370,7 @@ impl AsyncFileEngine {
                     offset,
                     wrapped_user_data,
                 ))
+                .map(|()| FileEngineOk::Submitted)
                 .map_err(|(io_uring_error, data)| RequestError {
                     req: data.take_req(),
                     error: AsyncIoError::IoUring(io_uring_error),
@@ -379,6 +380,19 @@ impl AsyncFileEngine {
         // The read spans the overlay and the backing file: one operation per
         // run, all or none, so a full ring throttles the request whole.
         let parts = u32::try_from(runs.len()).unwrap();
+        // shortcut: a read of more runs than the ring has entries can never
+        // be submitted whole, and waiting for completions would not help, so
+        // it is read here, blocking. Upgrade to submitting it in batches if
+        // such reads turn out to matter.
+        if parts > u32::from(IO_URING_NUM_ENTRIES) {
+            return match self.read_blocking(mem, addr, &runs) {
+                Ok(()) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: AsyncIoError::IO(err),
+                }),
+            };
+        }
         let pending = self.ring.pending_sqes().unwrap_or(u32::MAX);
         if self.ring.num_ops() + parts > u32::from(IO_URING_NUM_ENTRIES) {
             return Err(RequestError {
@@ -425,6 +439,35 @@ impl AsyncFileEngine {
                         error: AsyncIoError::IoUring(err),
                     });
                 }
+            }
+        }
+        Ok(FileEngineOk::Submitted)
+    }
+
+    /// Read the `runs` (as `Overlay::runs` returns them, tiling the request)
+    /// into guest memory at `addr` without the ring.
+    fn read_blocking(
+        &self,
+        mem: &GuestMemoryMmap,
+        addr: GuestAddress,
+        runs: &[(u64, u64, bool)],
+    ) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        let start = runs.first().map_or(0, |run| run.0);
+        let mut buf = vec![0u8; 64 * 1024];
+        for &(run_offset, run_len, in_overlay) in runs {
+            let file = match &self.overlay {
+                Some(overlay) if in_overlay => &overlay.file,
+                _ => &self.file,
+            };
+            let mut done = 0;
+            while done < run_len {
+                let n = usize::try_from(run_len - done).unwrap().min(buf.len());
+                file.read_exact_at(&mut buf[..n], run_offset + done)?;
+                mem.write_slice(&buf[..n], addr.unchecked_add(run_offset - start + done))
+                    .map_err(std::io::Error::other)?;
+                done += n as u64;
             }
         }
         Ok(())

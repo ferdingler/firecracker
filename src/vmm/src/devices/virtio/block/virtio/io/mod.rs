@@ -138,7 +138,7 @@ impl FileEngine {
     ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
         match self {
             FileEngine::Async(engine) => match engine.push_read(offset, mem, addr, count, req) {
-                Ok(_) => Ok(FileEngineOk::Submitted),
+                Ok(ok) => Ok(ok),
                 Err(err) => Err(RequestError {
                     req: err.req,
                     error: BlockIoError::Async(err.error),
