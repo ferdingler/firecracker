@@ -1878,6 +1878,37 @@ mod tests {
     }
 
     #[test]
+    fn test_get_id_with_oversized_buffer_succeeds() {
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let mut block = default_block(engine);
+            let mem = default_mem();
+            let interrupt = default_interrupt();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            set_queue(&mut block, 0, vq.create_queue());
+            block.activate(mem.clone(), interrupt).unwrap();
+            read_blk_req_descriptors(&vq);
+
+            let request_type_addr = GuestAddress(vq.dtable[0].addr.get());
+            let data_addr = GuestAddress(vq.dtable[1].addr.get());
+            let status_addr = GuestAddress(vq.dtable[2].addr.get());
+
+            // Guest offers a write-only buffer longer than VIRTIO_BLK_ID_BYTES.
+            vq.dtable[1].len.set(VIRTIO_BLK_ID_BYTES + 1);
+            mem.write_obj::<u32>(VIRTIO_BLK_T_GET_ID, request_type_addr)
+                .unwrap();
+
+            simulate_queue_event(&mut block, Some(true));
+
+            // The id was written to the buffer ...
+            let mut buf = [0; VIRTIO_BLK_ID_BYTES as usize];
+            mem.read_slice(&mut buf, data_addr).unwrap();
+            assert_eq!(buf, block.disk().image_id);
+            // ... so the request should complete with OK, not IOERR.
+            assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
+        }
+    }
+
+    #[test]
     fn test_end_of_region() {
         for engine in [FileEngineType::Sync, FileEngineType::Async] {
             let mut block = default_block(engine);
@@ -2373,6 +2404,7 @@ mod tests {
 
             let hdr_desc = &vq.dtable[idx as usize];
             hdr_desc.addr.set(hdr_addr.0);
+            hdr_desc.len.set(16);
             hdr_desc.flags.set(VIRTQ_DESC_F_NEXT);
             hdr_desc.next.set(idx + 1);
 

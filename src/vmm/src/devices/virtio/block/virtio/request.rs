@@ -182,7 +182,8 @@ impl PendingRequest {
                 }
             }
             (Ok(transferred_data_len), RequestType::GetDeviceID) => {
-                Status::from_data(self.data_len, transferred_data_len, true)
+                // The id is VIRTIO_BLK_ID_BYTES long, whatever the guest's buffer.
+                Status::from_data(VIRTIO_BLK_ID_BYTES, transferred_data_len, true)
             }
             (Err(IoErr::UnsupportedRequest(op)), _) | (_, RequestType::Unsupported(op)) => {
                 Status::Unsupported { op }
@@ -274,6 +275,11 @@ impl Request {
         // The head contains the request type which MUST be readable.
         if avail_desc.is_write_only() {
             return Err(VirtioBlockError::UnexpectedWriteOnlyDescriptor);
+        }
+
+        // The header is read from the head descriptor alone.
+        if (avail_desc.len as usize) < size_of::<RequestHeader>() {
+            return Err(VirtioBlockError::DescriptorLengthTooSmall);
         }
 
         let request_header = RequestHeader::read_from(mem, avail_desc.addr)?;
@@ -605,6 +611,33 @@ mod tests {
             }
 
             assert_eq!(request.status_addr.raw_value(), self.status_desc.addr.get());
+        }
+    }
+
+    /// Unveil repro bop-g5 / cx6: a head descriptor shorter than the 16-byte request header
+    /// must be rejected, not parsed with header bytes read from beyond the descriptor.
+    #[test]
+    fn repro_parse_short_head_descriptor() {
+        let mem = &default_mem();
+        let queue = VirtQueue::new(GuestAddress(0), mem, 16);
+        let chain = RequestDescriptorChain::new(&queue);
+        chain.set_header(RequestHeader::new(VIRTIO_BLK_T_IN, 0));
+        chain
+            .data_desc
+            .flags
+            .set(VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE);
+        chain.data_desc.len.set(512);
+        // Sanity: well-formed chain parses.
+        chain.check_parse(true);
+
+        for short_len in [0u32, 1, 8, 15] {
+            chain.header_desc.len.set(short_len);
+            let mut q = queue.create_queue();
+            let res = Request::parse(&q.pop().unwrap().unwrap(), mem, NUM_DISK_SECTORS);
+            assert!(
+                res.is_err(),
+                "head descriptor len {short_len} < 16 accepted: {res:?}"
+            );
         }
     }
 
