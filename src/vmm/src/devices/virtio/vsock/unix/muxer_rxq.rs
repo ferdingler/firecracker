@@ -66,7 +66,7 @@ impl MuxerRxQ {
     ///
     /// A push will fail when:
     /// - trying to push a connection key onto an out-of-sync, or full queue; or
-    /// - trying to push an RST onto a queue already full of RSTs.
+    /// - trying to push an RST onto a full queue holding no connection key to evict.
     ///
     /// RSTs take precedence over connections, because connections can always be queried for
     /// pending RX data later. Aside from this queue, there is no other storage for RSTs, so
@@ -76,8 +76,10 @@ impl MuxerRxQ {
     /// - `true` if the new item has been successfully queued; or
     /// - `false` if there was no room left in the queue.
     pub fn push(&mut self, rx: MuxerRx) -> bool {
-        // Pushing to a non-full, synchronized queue will always succeed.
-        if self.is_synced() && !self.is_full() {
+        // Pushing to a non-full, synchronized queue will always succeed. So does pushing an RST
+        // to a non-full queue that is out of sync: an RST is not rebuilt from the connection
+        // map, so it needs no eviction and does not change the sync state.
+        if !self.is_full() && (self.is_synced() || matches!(rx, MuxerRx::RstPkt { .. })) {
             self.q.push_back(rx);
             return true;
         }

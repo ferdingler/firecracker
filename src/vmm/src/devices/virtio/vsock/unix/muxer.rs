@@ -456,6 +456,9 @@ impl VsockMuxer {
 
             // A new host-initiated connection is ready to be accepted.
             Some(EpollListener::HostSock) => {
+                // Reclaim slots held by connections whose kill timer has expired, as the guest
+                // request path does, before deciding the table is full.
+                self.sweep_killq();
                 if !self.make_connection_room() {
                     // If we're already maxed-out on connections, we'll just accept and
                     // immediately discard this potentially new one.
@@ -489,8 +492,8 @@ impl VsockMuxer {
             Some(EpollListener::LocalStream(_)) => {
                 if let Some(EpollListener::LocalStream(mut stream)) = self.remove_listener(fd) {
                     Self::read_local_stream_port(&mut stream)
-                        .map(|peer_port| (self.allocate_local_port(), peer_port))
-                        .and_then(|(local_port, peer_port)| {
+                        .and_then(|peer_port| {
+                            let local_port = self.allocate_local_port();
                             self.add_connection(
                                 ConnMapKey {
                                     local_port,
@@ -505,6 +508,8 @@ impl VsockMuxer {
                                     self.metrics.clone(),
                                 ),
                             )
+                            // The port is only owned by a connection that was added.
+                            .inspect_err(|_| self.free_local_port(local_port))
                         })
                         .unwrap_or_else(|err| {
                             info!("vsock: error adding local-init connection: {:?}", err);
@@ -1755,6 +1760,111 @@ mod tests {
         assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RESPONSE);
     }
 
+    /// g4: MUXER_KILLQ_SIZE + 1 connections enter their shutdown-pending state, so the last one
+    /// is left out of the full kill queue (queue unsynced). When all kill timers have expired
+    /// before the next sweep, the resync (`from_conn_map`) only queues still-future expiries and
+    /// skips the expired, unqueued connection, then marks the queue synced. The connection must
+    /// still be terminated by the sweep.
+    #[test]
+    fn test_g4_killq_resync_skips_expired_unqueued_conn() {
+        let mut ctx = MuxerTestContext::new("muxer_killq_g4");
+        let local_port = 1026;
+        let peer_port_first = 1025;
+        let n = defs::MUXER_KILLQ_SIZE + 1;
+        let mut listener = ctx.create_local_listener(local_port);
+
+        for peer_port in peer_port_first..peer_port_first + n {
+            ctx.init_tx_pkt(local_port, peer_port, uapi::VSOCK_OP_REQUEST);
+            ctx.send();
+            ctx.notify_muxer();
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RESPONSE);
+            {
+                let _stream = listener.accept();
+            }
+            ctx.notify_muxer();
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_SHUTDOWN);
+        }
+        assert!(!ctx.muxer.killq.is_synced());
+
+        // Let every kill timer (including the last connection's) expire before any sweep.
+        std::thread::sleep(std::time::Duration::from_millis(
+            csm_defs::CONN_SHUTDOWN_TIMEOUT_MS + 200,
+        ));
+
+        // Trigger sweeps by requesting a new connection, twice (a second sweep would also catch
+        // a connection that a correct resync merely deferred).
+        for extra in 0..2 {
+            ctx.init_tx_pkt(
+                local_port,
+                peer_port_first + n + extra,
+                uapi::VSOCK_OP_REQUEST,
+            );
+            ctx.send();
+        }
+
+        // Killed connections stay in conn_map until their RST is delivered, so count kills.
+        assert_eq!(
+            ctx.muxer.metrics.conns_killed.count(),
+            u64::from(n),
+            "{} connections had an expired kill timer, but the sweeps killed only {}: the \
+             expired connection left out of the full kill queue is never terminated",
+            n,
+            ctx.muxer.metrics.conns_killed.count()
+        );
+    }
+
+    /// G10/cex10: the guest fills the RX queue, desyncs it, then sends unroutable packets that
+    /// each evict a ConnRx entry with an RST until only RSTs remain. After the guest drains
+    /// one RST the queue is unsynced, not full, and holds no ConnRx entry. A further
+    /// unroutable packet must still get its RST ("a push fails only when the queue is full
+    /// of RSTs", muxer_rxq.rs docs), but the RST is dropped.
+    #[test]
+    fn test_g10_rst_dropped_on_unsynced_nonfull_queue() {
+        let mut ctx = MuxerTestContext::new("g10_rst_drop");
+        let local_port = 1026;
+        let peer_port_first = 1025;
+        let mut listener = ctx.create_local_listener(local_port);
+        let mut streams: Vec<UnixStream> = Vec::new();
+
+        // Fill the queue with 256 connection responses, then one more to desync it.
+        for peer_port in peer_port_first..peer_port_first + defs::MUXER_RXQ_SIZE {
+            ctx.init_tx_pkt(local_port, peer_port, uapi::VSOCK_OP_REQUEST);
+            ctx.send();
+            streams.push(listener.accept());
+        }
+        ctx.init_tx_pkt(
+            local_port,
+            peer_port_first + defs::MUXER_RXQ_SIZE,
+            uapi::VSOCK_OP_REQUEST,
+        );
+        ctx.send();
+        assert!(!ctx.muxer.rxq.is_synced());
+
+        // 256 unroutable (non-REQUEST) packets: each RST evicts a ConnRx entry.
+        for i in 0..defs::MUXER_RXQ_SIZE {
+            ctx.init_tx_pkt(2000, 3000 + i, uapi::VSOCK_OP_RW);
+            ctx.send();
+        }
+        assert_eq!(ctx.muxer.rxq.len(), defs::MUXER_RXQ_SIZE as usize);
+
+        // Guest drains one RST: 255 RSTs left, queue unsynced and not full.
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+        let before = ctx.muxer.rxq.len();
+        assert_eq!(before, defs::MUXER_RXQ_SIZE as usize - 1);
+
+        // One more unroutable packet: its RST must be queued.
+        ctx.init_tx_pkt(2000, 5000, uapi::VSOCK_OP_RW);
+        ctx.send();
+        assert_eq!(
+            ctx.muxer.rxq.len(),
+            before + 1,
+            "RST dropped although the RX queue (len {before}) is not full"
+        );
+    }
+
     #[test]
     fn test_muxer_killq() {
         let mut ctx = MuxerTestContext::new("muxer_killq");
@@ -1803,10 +1913,11 @@ mod tests {
         // We count +2, because there are two extra connections being
         // done outside of the loop.
         assert_eq!(ctx.muxer.metrics.conns_added.count(), 130);
-        // Check that MUXER_KILLQ_SIZE connections were killed
+        // Check that all expired connections were killed, including the one that did not fit
+        // in the kill queue.
         assert_eq!(
             ctx.muxer.metrics.conns_killed.count(),
-            u64::from(defs::MUXER_KILLQ_SIZE)
+            u64::from(defs::MUXER_KILLQ_SIZE) + 1
         );
         // No connections should be removed at this point.
         assert_eq!(ctx.muxer.metrics.conns_removed.count(), 0);
@@ -1816,9 +1927,9 @@ mod tests {
         // than the kill queue, since an RST packet will be queued for each killed connection).
         assert!(ctx.muxer.killq.is_synced());
         assert!(ctx.muxer.has_pending_rx());
-        // There should be `defs::MUXER_KILLQ_SIZE` RSTs in the RX queue, from terminating the
-        // dying connections in the recent killq sweep.
-        for _p in peer_port_first..peer_port_last {
+        // There should be `defs::MUXER_KILLQ_SIZE + 1` RSTs in the RX queue, from terminating
+        // the dying connections in the recent killq sweep.
+        for _p in peer_port_first..=peer_port_last {
             ctx.recv();
             assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
             assert_eq!(ctx.rx_pkt.hdr.src_port(), local_port);
@@ -1827,7 +1938,7 @@ mod tests {
         // The connections should have been removed here.
         assert_eq!(
             ctx.muxer.metrics.conns_removed.count(),
-            u64::from(defs::MUXER_KILLQ_SIZE)
+            u64::from(defs::MUXER_KILLQ_SIZE) + 1
         );
 
         // There should be one more packet in the RX queue: the connection response our request
@@ -2154,5 +2265,108 @@ mod tests {
         ctx.muxer.activate().unwrap();
         let (_client, _) = ctx.pending_connect();
         assert_eq!(ctx.muxer.pending_connections.len(), 1);
+    }
+
+    /// Fill the table with guest-initiated connections the host closed, wait for every kill
+    /// timer to expire, and drain the SHUTDOWN packets. Nothing sweeps the kill queue afterwards.
+    fn g5_fill_with_expired(ctx: &mut MuxerTestContext, listener: &mut LocalListener) {
+        const LOCAL_PORT: u32 = 1026;
+        const PEER_PORT: u32 = 1025;
+        let mut streams = Vec::new();
+        for offset in 0..u32::try_from(TEST_MAX_CONNECTIONS).unwrap() {
+            ctx.init_tx_pkt(LOCAL_PORT, PEER_PORT + offset, uapi::VSOCK_OP_REQUEST);
+            ctx.send();
+            streams.push(listener.accept());
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RESPONSE);
+        }
+        drop(streams);
+        ctx.notify_muxer();
+        for _ in 0..TEST_MAX_CONNECTIONS {
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_SHUTDOWN);
+        }
+        assert_eq!(ctx.muxer.conn_map.len(), TEST_MAX_CONNECTIONS);
+        std::thread::sleep(std::time::Duration::from_millis(
+            csm_defs::CONN_SHUTDOWN_TIMEOUT_MS + 100,
+        ));
+        assert!(ctx.muxer.conn_map.values().all(|c| c.has_expired()));
+    }
+
+    #[test]
+    fn test_g5_host_connect_not_refused_by_expired_connections() {
+        let mut ctx = MuxerTestContext::new("g5_host_connect");
+        ctx.muxer.max_connections = TEST_MAX_CONNECTIONS;
+        let mut listener = ctx.create_local_listener(1026);
+        g5_fill_with_expired(&mut ctx, &mut listener);
+
+        // Every slot is held by a connection whose kill timer has expired. The accept path
+        // sweeps the kill queue, so the expired connections are killed and an RST is queued
+        // for each. The connect that triggered the sweep is still refused: killed connections
+        // hold their slot until the guest has received the RST.
+        let mut client = UnixStream::connect(ctx.muxer.host_sock_path()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0);
+        for _ in 0..TEST_MAX_CONNECTIONS {
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+        }
+
+        // With the slots free again, the next host connection is kept.
+        let mut client = UnixStream::connect(ctx.muxer.host_sock_path()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        assert_socket_open(&mut client);
+    }
+
+    /// Control: the guest REQUEST path sweeps, so after it the same host connect succeeds.
+    #[test]
+    fn test_g5_control_guest_request_sweeps_then_host_connects() {
+        let mut ctx = MuxerTestContext::new("g5_control");
+        ctx.muxer.max_connections = TEST_MAX_CONNECTIONS;
+        let mut listener = ctx.create_local_listener(1026);
+        g5_fill_with_expired(&mut ctx, &mut listener);
+
+        ctx.init_tx_pkt(1026, 2000, uapi::VSOCK_OP_REQUEST);
+        ctx.send();
+        for _ in 0..=TEST_MAX_CONNECTIONS {
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+        }
+        let mut client = UnixStream::connect(ctx.muxer.host_sock_path()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        assert_socket_open(&mut client);
+    }
+
+    // Forces `add_connection` to fail after `allocate_local_port` (see `fail_connect_after_port`).
+    fn fail_connect_after_port(ctx: &mut MuxerTestContext) -> UnixStream {
+        let (mut client, _) = ctx.pending_connect();
+        client.write_all(b"CONNECT 1025\n").unwrap();
+        // Same error path as an epoll ADD failure (ENOSPC, ENOMEM): add_connection returns Err.
+        ctx.muxer.max_connections = 0;
+        ctx.notify_muxer();
+        assert!(ctx.muxer.conn_map.is_empty());
+        client
+    }
+
+    #[test]
+    fn test_unveil_g9_failed_connect_frees_local_port() {
+        let mut ctx = MuxerTestContext::new("g9_port_leak");
+        let _client = fail_connect_after_port(&mut ctx);
+        assert!(
+            ctx.muxer.local_port_set.is_empty(),
+            "leaked local ports after failed connect: {:?}",
+            ctx.muxer.local_port_set
+        );
+    }
+
+    #[test]
+    fn test_unveil_g9_drop_connections_after_failed_connect() {
+        let mut ctx = MuxerTestContext::new("g9_drop_assert");
+        let _client = fail_connect_after_port(&mut ctx);
+        // Snapshot path: must not hit the debug_assert on a leaked port.
+        ctx.muxer.drop_connections();
     }
 }

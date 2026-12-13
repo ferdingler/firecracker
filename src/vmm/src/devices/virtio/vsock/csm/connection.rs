@@ -608,6 +608,9 @@ where
     /// connection is asked to yield a packet, via `recv_pkt()`).
     pub fn kill(&mut self) {
         self.state = ConnState::Killed;
+        // The kill timer has done its job; a stale expiry would make a rebuilt kill queue
+        // select this connection again.
+        self.expiry = None;
         self.pending_rx.insert(PendingRx::Rst);
         // We're sending an RST, so anything still buffered for the host is forfeit.
         self.tx_buf.clear();
