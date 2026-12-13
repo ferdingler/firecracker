@@ -55,6 +55,8 @@ pub enum VhostUserError {
     VhostUserMemoryNotShareable,
     /// Invalid used address: {0}
     UsedAddress(GuestMemoryError),
+    /// No interrupt notifier is available for queue {0}
+    MissingNotifier(usize),
 }
 
 // Trait with all methods we use from `Frontend` from vhost crate.
@@ -443,18 +445,15 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
 
             // No matter the queue, we set irq_evt for signaling the guest that buffers were
             // consumed.
+            // The transport has no notifier for a queue when the guest never assigned it an
+            // interrupt (for example an MSI-X vector). The guest controls that, so fail the
+            // activation instead of panicking.
+            let notifier = u16::try_from(*queue_index)
+                .ok()
+                .and_then(|idx| interrupt.notifier(VirtioInterruptType::Queue(idx)))
+                .ok_or(VhostUserError::MissingNotifier(*queue_index))?;
             self.vu
-                .set_vring_call(
-                    *queue_index,
-                    interrupt
-                        .notifier(VirtioInterruptType::Queue(
-                            (*queue_index).try_into().unwrap_or_else(|_| {
-                                panic!("vhost-user: invalid queue index: {}", *queue_index)
-                            }),
-                        ))
-                        .as_ref()
-                        .unwrap(),
-                )
+                .set_vring_call(*queue_index, notifier)
                 .map_err(VhostUserError::VhostUserSetVringCall)?;
 
             self.vu
@@ -856,6 +855,69 @@ pub(crate) mod tests {
             assert_eq!(region.mmap_offset, expected.mmap_offset);
             assert_eq!(region.mmap_handle, expected.mmap_handle);
         }
+    }
+
+    #[test]
+    fn test_setup_backend_without_notifier() {
+        #[derive(Debug)]
+        struct NoNotifier(Arc<std::sync::atomic::AtomicU32>);
+
+        impl VirtioInterrupt for NoNotifier {
+            fn trigger(
+                &self,
+                _: VirtioInterruptType,
+            ) -> Result<(), crate::vstate::interrupts::InterruptError> {
+                Ok(())
+            }
+
+            fn status(&self) -> Arc<std::sync::atomic::AtomicU32> {
+                self.0.clone()
+            }
+
+            fn has_pending_interrupt(&self, _: VirtioInterruptType) -> bool {
+                false
+            }
+
+            fn ack_interrupt(&self, _: VirtioInterruptType) {}
+        }
+
+        struct MockFrontend;
+
+        impl VhostUserHandleBackend for MockFrontend {
+            fn set_mem_table(&self, _: &[VhostUserMemoryRegionInfo]) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_vring_num(&self, _: usize, _: u16) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_vring_addr(&self, _: usize, _: &VringConfigData) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_vring_base(&self, _: usize, _: u16) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+        }
+
+        let mut vuh = VhostUserHandleImpl {
+            vu: MockFrontend,
+            socket_path: "".to_string(),
+        };
+
+        let file = TempFile::new().unwrap().into_file();
+        file.set_len(0x10000).unwrap();
+        let guest_memory = create_mem(file, &[(GuestAddress(0x0), 0x10000)], libc::MAP_SHARED);
+        let mut queue = Queue::new(128);
+        queue.config.ready = true;
+        queue.config.size = queue.config.max_size;
+        queue.initialize(&guest_memory).unwrap();
+        let event_fd = EventFd::new(0).unwrap();
+
+        let interrupt = Arc::new(NoNotifier(Arc::default()));
+        let res = vuh.setup_backend(&guest_memory, &[(0, &queue, &event_fd)], interrupt);
+        assert!(matches!(res, Err(VhostUserError::MissingNotifier(0))));
     }
 
     #[test]
