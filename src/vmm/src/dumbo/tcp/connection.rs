@@ -388,6 +388,11 @@ impl Connection {
     // Returns the window size which should be written to an outgoing segment. This is going to be
     // even more useful when we'll support window scaling.
     fn local_rwnd(&self) -> u16 {
+        // `ack_to_send` can be at the window edge plus one when an incoming FIN was
+        // acknowledged: the window is then closed, not wrapped around.
+        if !seq_at_or_after(self.local_rwnd_edge, self.ack_to_send) {
+            return 0;
+        }
         let rwnd = (self.local_rwnd_edge - self.ack_to_send).0;
 
         u16::try_from(rwnd).unwrap_or(u16::MAX)
@@ -1383,6 +1388,62 @@ pub(crate) mod tests {
         let resent = t.write_next_segment(&mut c, payload_src).unwrap().unwrap();
         check_control_segment(&resent, 0, TcpFlags::FIN | TcpFlags::ACK);
         assert_eq!(resent.sequence_number(), fin_seq);
+    }
+
+    // A FIN that arrives when the receive window is already full is ACKed by moving ack_to_send
+    // one past local_rwnd_edge. The window advertised in that ACK must stay 0 (nothing more can be
+    // accepted); the unchecked `ack_to_send += 1` makes `local_rwnd_edge - ack_to_send` wrap to
+    // 0xFFFF_FFFF, which `local_rwnd()` then turns into u16::MAX.
+    #[test]
+    fn test_fin_with_full_window_does_not_advertise_open_window() {
+        let mut buf1 = [0u8; 100];
+        let mut buf2 = [0u8; 100];
+        let mut dbuf = [0u8; 2000];
+        let mut t = ConnectionTester::new();
+
+        let mut syn = t.write_syn(buf1.as_mut());
+        syn.set_flags_after_ns(TcpFlags::SYN);
+        let mut c = t.passive_open(&syn).unwrap();
+        let conn_isn = t
+            .write_next_segment(&mut c, None)
+            .unwrap()
+            .unwrap()
+            .sequence_number();
+
+        let mut ack = t.write_ctrl(buf2.as_mut());
+        ack.set_flags_after_ns(TcpFlags::ACK);
+        ack.set_sequence_number(t.remote_isn.wrapping_add(1));
+        ack.set_ack_number(conn_isn.wrapping_add(1));
+        t.receive_segment(&mut c, &ack).unwrap();
+        assert!(c.is_established());
+
+        // The guest fills the whole receive window (10000 bytes) with data segments.
+        let data = [7u8; 1000];
+        let mut seq = t.remote_isn.wrapping_add(1);
+        for _ in 0..10 {
+            let mut d = t.write_data(dbuf.as_mut(), &data);
+            d.set_flags_after_ns(TcpFlags::ACK);
+            d.set_sequence_number(seq);
+            d.set_ack_number(conn_isn.wrapping_add(1));
+            let (n, _) = t.receive_segment(&mut c, &d).unwrap();
+            assert_eq!(n.map(NonZeroUsize::get), Some(1000));
+            seq = seq.wrapping_add(1000);
+        }
+        assert_eq!(c.local_rwnd(), 0);
+
+        // Then it sends a FIN at the next sequence number.
+        let mut fin = t.write_ctrl(buf2.as_mut());
+        fin.set_flags_after_ns(TcpFlags::FIN | TcpFlags::ACK);
+        fin.set_sequence_number(seq);
+        fin.set_ack_number(conn_isn.wrapping_add(1));
+        t.receive_segment(&mut c, &fin).unwrap();
+        assert!(c.fin_received());
+
+        // The ACK for the FIN must not advertise an open window.
+        let payload_src = Some((&[][..], Wrapping(conn_isn.wrapping_add(1))));
+        let s = t.write_next_segment(&mut c, payload_src).unwrap().unwrap();
+        assert_eq!(s.ack_number(), seq.wrapping_add(1));
+        assert_eq!(s.window_size(), 0, "FIN ACK advertised an open window");
     }
 
     #[test]

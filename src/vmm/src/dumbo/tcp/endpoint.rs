@@ -324,7 +324,12 @@ impl Endpoint {
     }
 
     pub fn next_segment_status(&self) -> NextSegmentStatus {
+        // New data is available only if the window allows it and unsent response bytes remain
+        // (the whole response may already be in flight, waiting for its ACK).
+        let response_end =
+            self.initial_response_seq + Wrapping(u32::try_from(self.response_buf.len()).unwrap());
         let can_send_new_data = !self.response_buf.is_empty()
+            && seq_after(response_end, self.connection.first_not_sent())
             && seq_after(
                 self.connection.remote_rwnd_edge(),
                 self.connection.first_not_sent(),
@@ -783,6 +788,56 @@ mod tests {
         endpoint.receive_segment(&ack, mock_callback);
         assert!(endpoint.response_buf.is_empty());
         assert_eq!(endpoint.next_segment_status(), NextSegmentStatus::Nothing);
+    }
+
+    #[test]
+    fn test_endpoint_status_after_whole_response_sent() {
+        // Once every response byte has been sent (still unacknowledged), nothing new can be sent
+        // and no retransmission is pending, so the status must not claim a segment is available.
+        let mut buf = [0u8; 500];
+        let mut write_buf = [0u8; RCV_BUF_MAX_SIZE as usize + 100];
+        let t = ConnectionTester::new();
+
+        let mut syn = t.write_syn(buf.as_mut());
+        syn.set_flags_after_ns(TcpFlags::SYN);
+        let remote_isn = syn.sequence_number();
+        let mut endpoint = Endpoint::new_with_defaults(&syn).unwrap();
+        let endpoint_isn = endpoint
+            .write_next_segment(write_buf.as_mut(), t.mss_reserved)
+            .unwrap()
+            .inner()
+            .sequence_number();
+        let mut ack = t.write_ctrl(buf.as_mut());
+        ack.set_flags_after_ns(TcpFlags::ACK);
+        ack.set_ack_number(endpoint_isn.wrapping_add(1));
+        endpoint.receive_segment(&ack, mock_callback);
+
+        let request = b"GET http://169.254.169.255/asdfghjkl HTTP/1.1\r\n\r\n";
+        {
+            let mut data = t.write_data(write_buf.as_mut(), request.as_ref());
+            data.set_flags_after_ns(TcpFlags::ACK);
+            data.set_sequence_number(remote_isn.wrapping_add(1));
+            data.set_ack_number(endpoint_isn.wrapping_add(1));
+            endpoint.receive_segment(&data, mock_callback);
+        }
+        // The whole response fits in one segment.
+        assert_eq!(endpoint.next_segment_status(), NextSegmentStatus::Available);
+        assert!(
+            endpoint
+                .write_next_segment(write_buf.as_mut(), t.mss_reserved)
+                .is_some()
+        );
+        // Nothing is left to write.
+        assert!(
+            endpoint
+                .write_next_segment(write_buf.as_mut(), t.mss_reserved)
+                .is_none()
+        );
+        assert_ne!(
+            endpoint.next_segment_status(),
+            NextSegmentStatus::Available,
+            "Available although write_next_segment has nothing to send"
+        );
     }
 
     #[test]

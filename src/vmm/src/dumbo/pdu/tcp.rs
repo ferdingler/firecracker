@@ -250,7 +250,10 @@ impl<T: NetworkBytes + Debug> TcpSegment<'_, T> {
                     continue;
                 }
                 OPTION_KIND_MSS => {
-                    // Read from option data (we skip checking if the len is valid).
+                    // The MSS option is exactly 4 bytes long (kind, length, 2 data bytes).
+                    if b[i + 1] != 4 {
+                        return Err(TcpError::MssOption);
+                    }
                     // TODO: To be super strict, we should make sure there aren't additional MSS
                     // options present (which would be super wrong). Should we be super strict?
                     let mss = b.ntohs_unchecked(i + 2);

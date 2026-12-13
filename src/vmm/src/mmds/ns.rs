@@ -32,6 +32,8 @@ const DEFAULT_IPV4_ADDR: [u8; 4] = [169, 254, 169, 254];
 const DEFAULT_TCP_PORT: u16 = 80;
 const DEFAULT_MAX_CONNECTIONS: usize = 30;
 const DEFAULT_MAX_PENDING_RESETS: usize = 100;
+// The more-fragments bit of the IPv4 flags field.
+const IPV4_FLAG_MORE_FRAGMENTS: u8 = 1;
 
 #[derive(Debug, PartialEq, thiserror::Error, displaydoc::Display)]
 enum WriteArpFrameError {
@@ -169,7 +171,11 @@ impl MmdsNetworkStack {
         // checksum computation from the guest driver to some other entity. Clear up this entire
         // context at some point!
         if let Ok(ip) = IPv4Packet::from_bytes(eth.payload(), false) {
-            if ip.protocol() == PROTOCOL_TCP {
+            // The TCP parser needs a whole segment: a fragment (more-fragments flag set, or a
+            // non-zero offset) does not start with a TCP header. Fragments are not reassembled.
+            let (flags, fragment_offset) = ip.flags_and_fragment_offset();
+            let is_fragment = flags & IPV4_FLAG_MORE_FRAGMENTS != 0 || fragment_offset != 0;
+            if ip.protocol() == PROTOCOL_TCP && !is_fragment {
                 // Note-1: `remote_mac_address` is actually the network device mac address, where
                 // this TCP segment came from.
                 // Note-2: For every routed packet we will have a single source MAC address, because
@@ -198,7 +204,8 @@ impl MmdsNetworkStack {
                     Err(_) => METRICS.mmds.rx_accepted_err.inc(),
                 }
             } else {
-                // A non-TCP IPv4 packet heading towards the MMDS; we consider it unusual.
+                // A non-TCP or fragmented IPv4 packet heading towards the MMDS; we consider it
+                // unusual.
                 METRICS.mmds.rx_accepted_unusual.inc();
             }
             return true;
@@ -620,5 +627,33 @@ mod tests {
 
         assert!(ns.detour_arp(EthernetFrame::from_bytes(&buf[..len]).unwrap()));
         assert!(!ns.detour_ipv4(EthernetFrame::from_bytes(&buf[..len]).unwrap()));
+    }
+
+    // Unveil repro vsock-dumbo-parsers/G19: a non-first IPv4 fragment (fragment offset != 0) carries
+    // no TCP header, yet detour_ipv4 hands its payload to the TCP parser.
+    #[test]
+    fn test_non_first_ipv4_fragment_not_parsed_as_tcp() {
+        let mut ns =
+            MmdsNetworkStack::new_with_defaults(None, Arc::new(Mutex::new(Mmds::default())));
+        let mut buf = [0u8; 2000];
+        let mmds_addr = ns.ipv4_addr;
+
+        let len = ns.write_incoming_tcp_segment(buf.as_mut(), mmds_addr, TcpFlags::SYN);
+        // Turn the frame into a non-first fragment (offset 100 * 8 bytes, MF clear).
+        {
+            let mut eth = EthernetFrame::from_bytes_unchecked(&mut buf[..len]);
+            let mut ip = IPv4Packet::from_bytes_unchecked(eth.payload_mut());
+            ip.set_flags_and_fragment_offset(0, 100);
+        }
+        assert!(ns.detour_frame(&buf[..len]));
+
+        // Intended: the fragment's bytes are not a TCP header, so no connection is created and
+        // no SYN-ACK is produced.
+        let reply = ns.write_next_frame(buf.as_mut());
+        assert!(
+            reply.is_none(),
+            "non-first IPv4 fragment was parsed as TCP and answered with a frame of {} bytes",
+            reply.unwrap().get()
+        );
     }
 }
