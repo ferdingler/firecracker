@@ -186,6 +186,7 @@ impl VirtioPciCommonConfig {
             ),
         ];
 
+        let previous = self.driver_status;
         if (status & FAILED) != 0 {
             // Something went wrong in the guest.
             //
@@ -243,8 +244,10 @@ impl VirtioPciCommonConfig {
                 self.driver_status, status
             );
         }
-        // Writing 0 is a reset request, whatever state the device was in.
-        status == INIT
+        // Writing 0 is a reset request once the driver has moved the device out of INIT, or
+        // while an earlier reset left it active. A 0 written to a device still in INIT (the
+        // first thing a Linux driver does at probe) has nothing to reset, as for MMIO.
+        status == INIT && (previous != INIT || device_activated)
     }
 
     fn read_common_config_word(
@@ -690,6 +693,22 @@ mod tests {
         config.write(DEVICE_STATUS, INIT.as_slice(), device.clone(), true);
         config.read(DEVICE_STATUS, status.as_mut_slice(), device.clone());
         assert_eq!(status, INIT);
+    }
+
+    #[test]
+    fn test_reset_request_only_out_of_init() {
+        let mut config = default_pci_common_config();
+        let device = default_device();
+
+        // A Linux driver writes 0 first at probe: nothing to reset.
+        assert!(!config.write(DEVICE_STATUS, INIT.as_slice(), device.clone(), false));
+        // Once the driver has moved the device on, 0 asks for a reset.
+        config.write(DEVICE_STATUS, ACKNOWLEDGE.as_slice(), device.clone(), false);
+        assert!(config.write(DEVICE_STATUS, INIT.as_slice(), device.clone(), false));
+        // Back in INIT, a second 0 is not a new request.
+        assert!(!config.write(DEVICE_STATUS, INIT.as_slice(), device.clone(), false));
+        // A device an earlier reset left active is asked again.
+        assert!(config.write(DEVICE_STATUS, INIT.as_slice(), device.clone(), true));
     }
 
     #[test]
