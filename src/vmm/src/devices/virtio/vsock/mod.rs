@@ -131,6 +131,8 @@ pub enum VsockError {
     IovDeque(IovDequeError),
     /// Tried to push to full IovDeque.
     IovDequeOverflow,
+    /// The descriptor chain is malformed: it has an invalid link or loops.
+    MalformedDescChain,
 }
 
 impl From<IoVecError> for VsockError {
@@ -142,6 +144,7 @@ impl From<IoVecError> for VsockError {
             IoVecError::OverflowedDescriptor => VsockError::DescChainOverflow,
             IoVecError::IovDeque(err) => VsockError::IovDeque(err),
             IoVecError::IovDequeOverflow => VsockError::IovDequeOverflow,
+            IoVecError::MalformedChain => VsockError::MalformedDescChain,
             IoVecError::ChainTooShort(_, _) => VsockError::DescChainTooShortForHeader(0),
         }
     }

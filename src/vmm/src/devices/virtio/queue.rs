@@ -156,6 +156,14 @@ impl DescriptorChain {
         self.flags & VIRTQ_DESC_F_WRITE != 0
     }
 
+    /// Returns true if this descriptor says the chain continues, but [`Self::next_descriptor`]
+    /// returns nothing: the link is out of range, leads to an invalid descriptor, or the chain
+    /// is longer than the queue (a cycle). Chains the guest builds correctly end with the NEXT
+    /// flag cleared.
+    pub fn is_truncated(&self) -> bool {
+        self.flags & VIRTQ_DESC_F_NEXT != 0 && self.next_descriptor().is_none()
+    }
+
     /// Gets the next descriptor in this descriptor chain, if there is one.
     ///
     /// Note that this is distinct from the next descriptor chain returned by [`Queue::pop`], which

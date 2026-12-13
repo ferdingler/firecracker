@@ -26,6 +26,8 @@ pub enum IoVecError {
     OverflowedDescriptor,
     /// Tried to push to full IovDeque.
     IovDequeOverflow,
+    /// Descriptor chain is malformed: it has an invalid link or loops
+    MalformedChain,
     /// Descriptor chain of {0} bytes is shorter than the required {1} bytes
     ChainTooShort(u32, u32),
     /// Guest memory error: {0}
@@ -88,6 +90,9 @@ impl IoVecBuffer {
                 .ok_or(IoVecError::OverflowedDescriptor)?;
 
             next_descriptor = desc.next_descriptor();
+            if next_descriptor.is_none() && desc.is_truncated() {
+                return Err(IoVecError::MalformedChain);
+            }
         }
 
         Ok(())
@@ -317,6 +322,10 @@ impl<const L: u16> IoVecBufferMut<L> {
                 })?;
 
             next_descriptor = desc.next_descriptor();
+            if next_descriptor.is_none() && desc.is_truncated() {
+                self.vecs.pop_back(nr_iovecs);
+                return Err(IoVecError::MalformedChain);
+            }
         }
 
         if length < min_len {
@@ -683,6 +692,52 @@ mod tests {
         let head = q.pop().unwrap().unwrap();
         // SAFETY: This descriptor chain is only loaded into one buffer
         unsafe { IoVecBufferMutDefault::from_descriptor_chain(&mem, head).unwrap() };
+    }
+
+    // qit-g5 (qit-5): the guest links descriptor 0 to descriptor 1, and descriptor 1 has NEXT set
+    // with an out-of-range `next`. Intended: the malformed chain is rejected. Actual: descriptor 1
+    // is silently dropped and the chain is accepted as one descriptor.
+    #[test]
+    fn qit_g5_invalid_link_chain_is_rejected() {
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        let mut q = vq.create_queue();
+        q.config.ready = true;
+        vq.dtable[0].set(0x20000, 64, VIRTQ_DESC_F_NEXT, 1);
+        vq.dtable[1].set(0x20040, 64, VIRTQ_DESC_F_NEXT, 200); // 200 >= queue size
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+
+        let head = q.pop().unwrap().unwrap();
+        // SAFETY: This descriptor chain is only loaded once in this test
+        let res = unsafe { IoVecBuffer::from_descriptor_chain(&mem, head) };
+        let accepted = res.as_ref().map(|b| b.len()).ok();
+        assert!(
+            res.is_err(),
+            "malformed chain (desc 1 has an out-of-range next) accepted with {accepted:?} bytes"
+        );
+    }
+
+    // qit-g5 (qit-6): descriptor 0 links to itself. Intended: the cyclic chain is rejected.
+    // Actual: it is accepted as `queue_size` copies of the same descriptor.
+    #[test]
+    fn qit_g5_cyclic_chain_is_rejected() {
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        let mut q = vq.create_queue();
+        q.config.ready = true;
+        vq.dtable[0].set(0x20000, 64, VIRTQ_DESC_F_NEXT, 0);
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+
+        let head = q.pop().unwrap().unwrap();
+        // SAFETY: This descriptor chain is only loaded once in this test
+        let res = unsafe { IoVecBuffer::from_descriptor_chain(&mem, head) };
+        let accepted = res.as_ref().map(|b| b.len()).ok();
+        assert!(
+            res.is_err(),
+            "cyclic chain accepted with {accepted:?} bytes (one 64-byte descriptor repeated)"
+        );
     }
 
     #[test]
