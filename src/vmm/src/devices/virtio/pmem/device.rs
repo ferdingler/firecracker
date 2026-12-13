@@ -389,13 +389,27 @@ impl Pmem {
         }
 
         let mut cached_result = None;
-        while let Some(head) = self.queues[0].pop()? {
+        let mut pop_result = Ok(());
+        // Only the chains that are available now share the result of the first `msync`. A chain
+        // published after it started may follow guest stores that the `msync` did not cover, so
+        // it is left for the next kick, which the guest sends after publishing it.
+        for _ in 0..self.queues[0].len() {
+            let head = match self.queues[0].pop() {
+                Ok(Some(head)) => head,
+                Ok(None) => break,
+                Err(err) => {
+                    pop_result = Err(err.into());
+                    break;
+                }
+            };
             let add_result = match self.process_chain(head, &mut cached_result) {
                 Ok(()) => self.queues[0].add_used(head.index, 4),
                 Err(err) => {
                     error!("pmem: {err}");
                     self.metrics.event_fails.inc();
-                    self.queues[0].add_used(head.index, 0)
+                    // Tell the guest that the request failed, if it left room for a status.
+                    let written = self.write_failure_status(&head);
+                    self.queues[0].add_used(head.index, written)
                 }
             };
             if let Err(err) = add_result {
@@ -415,7 +429,23 @@ impl Pmem {
                     self.metrics.event_fails.inc();
                 });
         }
-        Ok(())
+        // Returned only now, so that a pop error does not lose the completions already added.
+        pop_result
+    }
+
+    /// Writes FAILURE to the status descriptor of a rejected chain if it is a valid one, and
+    /// returns the number of bytes written.
+    fn write_failure_status(&self, head: &DescriptorChain) -> u32 {
+        let active_state = self.device_state.active_state().unwrap();
+        match head.next_descriptor() {
+            Some(status) if status.is_write_only() && status.len == 4 => {
+                match active_state.mem.write_obj(FAILURE, status.addr) {
+                    Ok(()) => 4,
+                    Err(_) => 0,
+                }
+            }
+            _ => 0,
+        }
     }
 
     fn process_chain(
@@ -858,5 +888,240 @@ mod tests {
                 PmemError::Non4byteStatusDescriptor(0x69),
             ));
         }
+    }
+
+    fn g13_pmem(rl: bool) -> Pmem {
+        use crate::vmm_config::RateLimiterConfig;
+        use crate::vmm_config::TokenBucketConfig;
+        let kvm = Kvm::new(vec![]).unwrap();
+        let vm = Arc::new(KvmVm::new(kvm).unwrap());
+        let backing_file = TempFile::new().unwrap();
+        backing_file.as_file().set_len(0x20_0000).unwrap();
+        let bucket = |size| {
+            Some(TokenBucketConfig {
+                size,
+                one_time_burst: None,
+                refill_time: 1_000_000,
+            })
+        };
+        let config = PmemConfig {
+            id: "1".into(),
+            path_on_host: backing_file.as_path().to_str().unwrap().to_string(),
+            root_device: true,
+            read_only: false,
+            rate_limiter: rl.then(|| RateLimiterConfig {
+                bandwidth: bucket(1 << 30),
+                ops: bucket(100),
+            }),
+        };
+        // Keep the backing file alive for the test's duration (mmap holds it open).
+        let pmem = Pmem::new(vm, config).unwrap();
+        std::mem::forget(backing_file);
+        pmem
+    }
+
+    /// g13/cx18: one valid flush request completes, and its status descriptor aliases the
+    /// guest's own avail idx so the next pop() fails with InvalidAvailIdx. The completion
+    /// already added to the used ring must still be published to the guest.
+    #[test]
+    fn g13_completions_published_when_later_pop_fails() {
+        let mut pmem = g13_pmem(false);
+        let mem = default_mem();
+        let interrupt = default_interrupt();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        pmem.queues[0] = vq.create_queue();
+        pmem.activate(mem.clone(), interrupt).unwrap();
+
+        // Status descriptor (4 bytes, device-written 0) lands on avail.idx (+ring[0]):
+        // idx becomes 0 while next_avail is 1, so len() = 0xFFFF > queue size.
+        let idx_addr = vq.avail.idx.location.0;
+        vq.avail.ring[0].set(0);
+        vq.dtable[0].set(0x1000, 4, VIRTQ_DESC_F_NEXT, 1);
+        vq.dtable[1].set(idx_addr, 4, VIRTQ_DESC_F_WRITE, 0);
+        mem.write_obj::<u32>(0, GuestAddress(0x1000)).unwrap();
+        vq.used.idx.set(0);
+        vq.avail.idx.set(1);
+
+        let _ = pmem.handle_queue();
+
+        assert_eq!(
+            vq.used.idx.get(),
+            1,
+            "completed request was added to the used ring but never published"
+        );
+    }
+    use vm_memory::GuestMemoryBackend;
+
+    /// Sum of Shared_Dirty + Private_Dirty (kB) of the VMA containing `addr`.
+    fn dirty_kb(addr: u64) -> u64 {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut in_vma = false;
+        let mut total = 0;
+        for line in smaps.lines() {
+            let first = line.split_whitespace().next().unwrap_or("");
+            if let Some((lo, hi)) = first.split_once('-')
+                && let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16))
+            {
+                in_vma = lo <= addr && addr < hi;
+                continue;
+            }
+            if in_vma && (line.starts_with("Shared_Dirty:") || line.starts_with("Private_Dirty:")) {
+                total += line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+            }
+        }
+        total
+    }
+
+    // Repro (unveil g14 / cx19): a later flush chain of one kick reuses the first chain's msync
+    // status even though the guest stored to the pmem region and then published the second
+    // flush request. A second vCPU stores to page 0 and publishes a second flush (avail.idx
+    // 1 -> 2) while the VMM thread is still inside msync of chain 1.
+    #[test]
+    fn test_flush_after_guest_store_is_covered_by_its_own_msync() {
+        const FILE_LEN: u64 = 0x20_0000;
+        let kvm = Kvm::new(vec![]).unwrap();
+        let vm = Arc::new(KvmVm::new(kvm).unwrap());
+        let file = TempFile::new().unwrap();
+        file.as_file().set_len(FILE_LEN).unwrap();
+        let config = PmemConfig {
+            id: "g14".into(),
+            path_on_host: file.as_path().to_str().unwrap().to_string(),
+            root_device: true,
+            read_only: false,
+            ..Default::default()
+        };
+        let mut pmem = Pmem::new(vm, config).unwrap();
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        pmem.queues[0] = vq.create_queue();
+        pmem.activate(mem.clone(), default_interrupt()).unwrap();
+
+        // Two flush chains: head (read-only, 4 bytes) -> status (write-only, 4 bytes).
+        for (i, (head, status)) in [(0x1000u64, 0x2000u64), (0x1100, 0x3000)]
+            .iter()
+            .enumerate()
+        {
+            let d = u16::try_from(2 * i).unwrap();
+            vq.avail.ring[i].set(d);
+            vq.dtable[d as usize].set(*head, 4, VIRTQ_DESC_F_NEXT, d + 1);
+            vq.dtable[d as usize + 1].set(*status, 4, VIRTQ_DESC_F_WRITE, 0);
+            mem.write_obj::<u32>(VIRTIO_PMEM_REQ_TYPE_FLUSH, GuestAddress(*head))
+                .unwrap();
+            mem.write_obj::<u32>(0x69, GuestAddress(*status)).unwrap();
+        }
+        vq.used.idx.set(0);
+        // Where avail.idx lives in guest memory (flags u16, idx u16).
+        let avail_idx_addr = GuestAddress(16 * 16 + 2);
+        vq.avail.idx.set(0x1234);
+        assert_eq!(mem.read_obj::<u16>(avail_idx_addr).unwrap(), 0x1234);
+        vq.avail.idx.set(1);
+
+        // Deterministic interleaving: chain 1's status page is made "missing" and watched with
+        // userfaultfd. The VMM writes that status right after its msync, so the fault handler
+        // plays "the guest on another vCPU, running right after msync #1": it stores to the
+        // pmem region, publishes flush chain 2 (avail.idx 1 -> 2) and only then lets the VMM go on.
+        let status1 = mem.get_host_address(GuestAddress(0x2000)).unwrap();
+        let uffd = userfaultfd::UffdBuilder::new()
+            .user_mode_only(true)
+            .create()
+            .unwrap();
+        uffd.register(status1.cast(), 4096).unwrap();
+        // SAFETY: page-aligned anonymous guest memory owned by `mem`.
+        let ret = unsafe { libc::madvise(status1.cast(), 4096, libc::MADV_DONTNEED) };
+        assert_eq!(ret, 0);
+
+        let base = pmem.mmap.mmap_ptr;
+        let guest_mem = mem.clone();
+        let status1_addr = status1 as u64;
+        let guest = std::thread::spawn(move || {
+            let event = uffd.read_event().unwrap().unwrap();
+            assert!(matches!(event, userfaultfd::Event::Pagefault { .. }));
+            // SAFETY: inside the mapping created by Pmem::new.
+            unsafe { (base as *mut u8).write_volatile(2) };
+            let dirty_after_store = dirty_kb(base);
+            guest_mem.write_obj::<u16>(2, avail_idx_addr).unwrap();
+            // SAFETY: resolves the fault on the registered page.
+            unsafe { uffd.zeropage(status1_addr as *mut _, 4096, true).unwrap() };
+            dirty_after_store
+        });
+        pmem.handle_queue().unwrap();
+        let dirty_after_store = guest.join().unwrap();
+        assert!(
+            dirty_after_store > 0,
+            "inconclusive: guest store not visible as dirty"
+        );
+
+        // Flush 2 was published while the msync of flush 1 was running: it is left for the next
+        // kick and gets its own msync.
+        assert_eq!(
+            vq.used.idx.get(),
+            1,
+            "flush 2 must not reuse the first msync"
+        );
+        assert_eq!(mem.read_obj::<u32>(GuestAddress(0x3000)).unwrap(), 0x69);
+        pmem.handle_queue().unwrap();
+        assert_eq!(vq.used.idx.get(), 2);
+        assert_eq!(mem.read_obj::<u32>(GuestAddress(0x2000)).unwrap(), 0);
+        assert_eq!(mem.read_obj::<u32>(GuestAddress(0x3000)).unwrap(), 0);
+        // The store made before flush 2 was published has been flushed.
+        let dirty = dirty_kb(base);
+        assert_eq!(
+            dirty, 0,
+            "{dirty} kB stored before flush 2 was published is unflushed"
+        );
+    }
+
+    // g8: a chain that fails validation (unknown request type) but carries a valid 4-byte
+    // device-writable status descriptor is completed through the used ring. The device must not
+    // leave the guest reading its own stale status buffer as the flush result.
+    #[test]
+    fn test_g8_rejected_chain_writes_status() {
+        let kvm = Kvm::new(vec![]).unwrap();
+        let vm = Arc::new(KvmVm::new(kvm).unwrap());
+
+        let dummy_file = TempFile::new().unwrap();
+        dummy_file.as_file().set_len(0x20_0000).unwrap();
+        let config = PmemConfig {
+            id: "1".into(),
+            path_on_host: dummy_file.as_path().to_str().unwrap().to_string(),
+            root_device: true,
+            read_only: false,
+            ..Default::default()
+        };
+        let mut pmem = Pmem::new(vm, config).unwrap();
+
+        let mem = default_mem();
+        let interrupt = default_interrupt();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        pmem.queues[0] = vq.create_queue();
+        pmem.activate(mem.clone(), interrupt).unwrap();
+
+        // Request type 0x69 (not FLUSH), valid status descriptor. The guest pre-fills the status
+        // buffer with 0, which is also the SUCCESS value.
+        vq.avail.ring[0].set(0);
+        vq.dtable[0].set(0x1000, 4, VIRTQ_DESC_F_NEXT, 1);
+        vq.dtable[1].set(0x2000, 4, VIRTQ_DESC_F_WRITE, 0);
+        mem.write_obj::<u32>(0x69, GuestAddress(0x1000)).unwrap();
+        mem.write_obj::<u32>(0, GuestAddress(0x2000)).unwrap();
+        vq.used.idx.set(0);
+        vq.avail.idx.set(1);
+
+        pmem.handle_queue().unwrap();
+
+        // The request was completed (used ring entry added)...
+        assert_eq!(vq.used.idx.get(), 1, "request must be completed");
+        // ...so the status word must say it failed; 0 (untouched / SUCCESS) is a false ack.
+        let status = mem.read_obj::<i32>(GuestAddress(0x2000)).unwrap();
+        assert_ne!(
+            status,
+            SUCCESS,
+            "rejected request completed (used.len={}) without a status: guest reads {status} = SUCCESS",
+            vq.used.ring[0].get().len
+        );
     }
 }
