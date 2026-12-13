@@ -578,6 +578,7 @@ impl VirtioPciDevice {
     }
 
     /// Determines if the driver has requested the device (re)init / reset itself
+    #[cfg(test)]
     fn is_driver_init(&self) -> bool {
         self.common_config.driver_status == INIT
     }
