@@ -1130,9 +1130,11 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn write_bar(&mut self, _base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
+        // Set when this very write asked for a device reset.
+        let mut reset_requested = false;
         match offset {
             o if o < u64::from(COMMON_CONFIG_BAR_OFFSET + COMMON_CONFIG_SIZE) => {
-                self.common_config.write(
+                reset_requested = self.common_config.write(
                     o - u64::from(COMMON_CONFIG_BAR_OFFSET),
                     data,
                     self.device.clone(),
@@ -1214,10 +1216,16 @@ impl PciDevice for VirtioPciDevice {
             }
         }
 
-        // Device has been reset by the driver
-        if self.device_activated.load(Ordering::SeqCst) && self.is_driver_init() {
+        // Device has been reset by the driver. Only the write that requested the reset triggers
+        // it, so a failed reset is not retried by unrelated BAR writes.
+        if reset_requested {
             let reset_succeeded = self.device.lock().unwrap().reset();
-            if reset_succeeded {
+            if !reset_succeeded && !self.device_activated.load(Ordering::SeqCst) {
+                // shortcut: a never-activated device whose reset is refused (vhost-user
+                // block) keeps its negotiated state, since nothing was handed to the backend
+                // yet; the next negotiation overwrites it. Revisit with issues 6277/6281.
+                error!("Failed to reset a device that was never activated");
+            } else if reset_succeeded {
                 self.device_activated.store(false, Ordering::SeqCst);
 
                 self.common_config.queue_select = 0;
@@ -2203,5 +2211,301 @@ mod tests {
         setup_queues(&mut locked);
         write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
         assert!(locked.device_activated.load(Ordering::SeqCst));
+    }
+
+    fn read_queue_enable(device: &mut VirtioPciDevice) -> u16 {
+        let mut v = 0u16;
+        device.read_bar(0, COMMON_CFG + QUEUE_ENABLE, v.as_mut_slice());
+        v
+    }
+
+    fn read_queue_msix_vector(device: &mut VirtioPciDevice) -> u16 {
+        let mut v = 0u16;
+        device.read_bar(0, COMMON_CFG + QUEUE_MSIX_VECTOR, v.as_mut_slice());
+        v
+    }
+
+    // Unveil fc-dev-conc ta-g1: a guest reset (status 0) before DRIVER_OK must clear
+    // the features the abandoned driver acknowledged (MMIO does this unconditionally).
+    #[test]
+    fn test_ta_g1_reset_before_driver_ok_clears_acked_features() {
+        let vmm = create_vmm_with_virtio_pci_device();
+        let device = get_virtio_device(&vmm);
+        let mut locked = device.lock().unwrap();
+
+        write_driver_status(&mut locked, ACKNOWLEDGE);
+        write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER);
+        let offered = read_device_features(&mut locked);
+        write_driver_features(&mut locked, offered);
+        let before = locked.virtio_device().lock().unwrap().acked_features();
+
+        write_driver_status(&mut locked, 0);
+        let status = read_driver_status(&mut locked);
+        let after = locked.virtio_device().lock().unwrap().acked_features();
+        // Release the lock before asserting so a failure does not poison it.
+        drop(locked);
+        assert_eq!(before, offered);
+        assert_eq!(status, 0);
+        assert_eq!(
+            after, 0,
+            "acked features survived a guest reset issued before DRIVER_OK"
+        );
+    }
+
+    // Same path: the queue_enable the old driver wrote survives a reset, and the
+    // next driver, which only sets up no queue, gets the device activated on stale rings.
+    #[test]
+    fn test_ta_g1_reset_before_driver_ok_clears_queue_state() {
+        let vmm = create_vmm_with_virtio_pci_device();
+        let device = get_virtio_device(&vmm);
+        let mut locked = device.lock().unwrap();
+
+        write_driver_status(&mut locked, ACKNOWLEDGE);
+        write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER);
+        let offered = read_device_features(&mut locked);
+        write_driver_features(&mut locked, offered);
+        write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER | FEATURES_OK);
+        setup_queues(&mut locked);
+        assert_eq!(read_queue_enable(&mut locked), 1);
+
+        write_driver_status(&mut locked, 0);
+        let status = read_driver_status(&mut locked);
+        let enable_after_reset = read_queue_enable(&mut locked);
+
+        // Second driver session configures no queue at all.
+        write_driver_status(&mut locked, ACKNOWLEDGE);
+        write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER);
+        let offered = read_device_features(&mut locked);
+        write_driver_features(&mut locked, offered);
+        write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER | FEATURES_OK);
+        write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+        let activated = locked.device_activated.load(Ordering::SeqCst);
+        drop(locked);
+        assert_eq!(status, 0);
+        assert_eq!(
+            enable_after_reset, 0,
+            "queue_enable survived a guest reset issued before DRIVER_OK"
+        );
+        assert!(
+            !activated,
+            "device activated on a queue the new driver never configured"
+        );
+    }
+
+    // Same path for MSI-X: queue_msix_vector must read NO_VECTOR after a reset.
+    #[test]
+    fn test_ta_g1_reset_before_driver_ok_clears_msix_vector() {
+        let vmm = create_vmm_with_virtio_pci_device();
+        let device = get_virtio_device(&vmm);
+        let mut locked = device.lock().unwrap();
+
+        write_driver_status(&mut locked, ACKNOWLEDGE);
+        locked.write_bar(0, COMMON_CFG + QUEUE_MSIX_VECTOR, 1u16.as_slice());
+        let before = read_queue_msix_vector(&mut locked);
+
+        write_driver_status(&mut locked, 0);
+        let status = read_driver_status(&mut locked);
+        let after = read_queue_msix_vector(&mut locked);
+        drop(locked);
+        assert_eq!(before, 1);
+        assert_eq!(status, 0);
+        assert_eq!(
+            after, 0xffff,
+            "MSI-X vector assignment survived a guest reset issued before DRIVER_OK"
+        );
+    }
+
+    // ---- Unveil repro: transport-activation-reset-hotplug / g2 (c6, c7) ----
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use event_manager::{EventOps, Events, MutEventSubscriber};
+    use vmm_sys_util::eventfd::EventFd as TestEventFd;
+
+    use crate::devices::virtio::ActivateError;
+    use crate::devices::virtio::device::VirtioDevice;
+    use crate::devices::virtio::queue::QueueConfig;
+    use crate::devices::virtio::transport::VirtioInterrupt;
+    use crate::vstate::memory::GuestMemoryMmap;
+
+    /// An entropy device whose backend reset can fail (as a vhost-user block drive's does)
+    /// and that counts how many times the transport asked it to reset.
+    #[derive(Debug)]
+    struct FlakyResetRng {
+        inner: Entropy,
+        resets: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl MutEventSubscriber for FlakyResetRng {
+        fn init(&mut self, ops: &mut EventOps) {
+            self.inner.init(ops)
+        }
+        fn process(&mut self, events: Events, ops: &mut EventOps) {
+            self.inner.process(events, ops)
+        }
+    }
+
+    impl VirtioDevice for FlakyResetRng {
+        crate::impl_device_type!(VirtioDeviceType::Rng);
+        fn avail_features(&self) -> u64 {
+            self.inner.avail_features()
+        }
+        fn acked_features(&self) -> u64 {
+            self.inner.acked_features()
+        }
+        fn set_acked_features(&mut self, f: u64) {
+            self.inner.set_acked_features(f)
+        }
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+        fn num_queues(&self) -> usize {
+            self.inner.num_queues()
+        }
+        fn queue_config(&self, i: usize) -> Option<&QueueConfig> {
+            self.inner.queue_config(i)
+        }
+        fn queue_config_mut(&mut self, i: usize) -> Option<&mut QueueConfig> {
+            self.inner.queue_config_mut(i)
+        }
+        fn queue_event(&self, i: usize) -> Option<&TestEventFd> {
+            self.inner.queue_event(i)
+        }
+        fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
+            self.inner.interrupt_trigger()
+        }
+        fn config_as_bytes(&self) -> &[u8] {
+            self.inner.config_as_bytes()
+        }
+        fn write_config(&mut self, o: u64, d: &[u8]) {
+            self.inner.write_config(o, d)
+        }
+        fn activate(
+            &mut self,
+            mem: GuestMemoryMmap,
+            interrupt: Arc<dyn VirtioInterrupt>,
+        ) -> Result<(), ActivateError> {
+            self.inner.activate(mem, interrupt)
+        }
+        fn is_activated(&self) -> bool {
+            self.inner.is_activated()
+        }
+        fn deactivate(&mut self) {
+            self.inner.deactivate()
+        }
+        fn _reset(&mut self) -> bool {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.inner._reset()
+        }
+        fn reset_queues(&mut self) {
+            self.inner.reset_queues()
+        }
+        fn commit_dirty(&self) {
+            self.inner.commit_dirty()
+        }
+    }
+
+    /// Boots a PCI VM with the flaky device activated by a full guest init sequence.
+    fn activated_flaky_device() -> (Vmm, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let mut vmm = default_vmm_with_pci();
+        let resets = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(true));
+        let dev = Arc::new(Mutex::new(FlakyResetRng {
+            inner: Entropy::new(RateLimiter::default()).unwrap(),
+            resets: resets.clone(),
+            fail: fail.clone(),
+        }));
+        let mut event_manager = crate::EventManager::new().unwrap();
+        vmm.device_manager
+            .attach_boot_virtio_device(
+                &vmm.vm,
+                "rng".to_string(),
+                dev,
+                &mut Cmdline::new(1024).unwrap(),
+                &mut event_manager,
+                false,
+            )
+            .unwrap();
+        let device = get_virtio_device(&vmm);
+        let mut locked = device.lock().unwrap();
+        write_driver_status(&mut locked, ACKNOWLEDGE);
+        write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER);
+        let features = read_device_features(&mut locked);
+        write_driver_features(&mut locked, features);
+        write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER | FEATURES_OK);
+        setup_queues(&mut locked);
+        write_driver_status(&mut locked, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+        assert!(locked.device_activated.load(Ordering::SeqCst));
+        drop(locked);
+        (vmm, resets, fail)
+    }
+
+    /// c6: a guest write that is not to DEVICE_STATUS must not re-run a reset that failed.
+    /// The reset can block on in-flight I/O, on the vCPU thread, under the transport lock.
+    #[test]
+    fn test_unrelated_bar_write_does_not_retry_failed_reset() {
+        let (vmm, resets, _fail) = activated_flaky_device();
+        let device = get_virtio_device(&vmm);
+        let mut locked = device.lock().unwrap();
+
+        write_driver_status(&mut locked, 0);
+        let after_status = resets.load(Ordering::SeqCst);
+        let still_active = locked.device_activated.load(Ordering::SeqCst);
+
+        // Unrelated common-config write (feature page select).
+        locked.write_bar(0, COMMON_CFG + DEVICE_FEATURE_SELECT, 1u32.as_slice());
+        // And an unrelated write to the device config space.
+        locked.write_bar(0, u64::from(DEVICE_CONFIG_BAR_OFFSET), 0u8.as_slice());
+        // Release the transport lock so a failed assertion does not poison it.
+        drop(locked);
+
+        assert_eq!(after_status, 1, "status 0 asks for one reset");
+        assert!(still_active, "reset failed, device stays active");
+        assert_eq!(
+            resets.load(Ordering::SeqCst),
+            1,
+            "the guest wrote DEVICE_STATUS once, but the device was asked to reset again on \
+             unrelated BAR writes"
+        );
+    }
+
+    /// c7: when the retried reset succeeds on an unrelated write, the MSI-X assignment the
+    /// guest has just programmed is torn down in the middle of that write.
+    #[test]
+    fn test_unrelated_bar_write_does_not_reset_msix() {
+        let (vmm, _resets, fail) = activated_flaky_device();
+        let device = get_virtio_device(&vmm);
+        let mut locked = device.lock().unwrap();
+
+        write_driver_status(&mut locked, 0); // fails, device stays active
+        assert!(locked.device_activated.load(Ordering::SeqCst));
+
+        // Guest programs a vector for queue 0 (not guarded by device status).
+        locked.write_bar(0, COMMON_CFG + QUEUE_SELECT, 0u16.as_slice());
+        locked.write_bar(0, COMMON_CFG + QUEUE_MSIX_VECTOR, 1u16.as_slice());
+        let read_vec = |d: &mut VirtioPciDevice| {
+            let mut v = 0u16;
+            d.read_bar(0, COMMON_CFG + QUEUE_MSIX_VECTOR, v.as_mut_slice());
+            v
+        };
+        assert_eq!(read_vec(&mut locked), 1);
+
+        // The backend can now be quiesced; the guest does an unrelated write.
+        fail.store(false, Ordering::SeqCst);
+        locked.write_bar(0, COMMON_CFG + DEVICE_FEATURE_SELECT, 1u32.as_slice());
+
+        let active = locked.device_activated.load(Ordering::SeqCst);
+        let vec = read_vec(&mut locked);
+        drop(locked);
+
+        assert!(
+            active,
+            "device was reset by a write that was not to DEVICE_STATUS"
+        );
+        assert_eq!(vec, 1, "MSI-X vector assignment was reset");
     }
 }

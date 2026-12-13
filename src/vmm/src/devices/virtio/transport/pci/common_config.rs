@@ -106,18 +106,20 @@ impl VirtioPciCommonConfig {
         }
     }
 
+    /// Handle a guest write. Returns true when the write was a device reset request (0 written
+    /// to `device_status`), which the caller must carry out.
     pub fn write(
         &mut self,
         offset: u64,
         data: &[u8],
         device: Arc<Mutex<dyn VirtioDevice>>,
         device_activated: bool,
-    ) {
+    ) -> bool {
         assert!(data.len() <= 8);
         let queue_index = self.queue_select as usize;
 
         match data.len() {
-            1 => self.write_common_config_byte(offset, data[0], &device, device_activated),
+            1 => return self.write_common_config_byte(offset, data[0], &device, device_activated),
             2 => {
                 let mut locked_device = device.lock().unwrap();
                 self.write_common_config_word(
@@ -132,6 +134,7 @@ impl VirtioPciCommonConfig {
                 data.len()
             ),
         }
+        false
     }
 
     fn read_common_config_byte(&self, offset: u64) -> u8 {
@@ -152,13 +155,14 @@ impl VirtioPciCommonConfig {
         value: u8,
         device: &Mutex<dyn VirtioDevice>,
         device_activated: bool,
-    ) {
+    ) -> bool {
         match offset {
-            DEVICE_STATUS => self.set_device_status(value, device, device_activated),
+            DEVICE_STATUS => return self.set_device_status(value, device, device_activated),
             _ => {
                 warn!("pci: invalid virtio config byte write: 0x{:x}", offset);
             }
         }
+        false
     }
 
     fn set_device_status(
@@ -166,7 +170,7 @@ impl VirtioPciCommonConfig {
         status: u8,
         device: &Mutex<dyn VirtioDevice>,
         device_activated: bool,
-    ) {
+    ) -> bool {
         /// Enforce the device status state machine per the virtio spec:
         ///   INIT -> ACKNOWLEDGE -> DRIVER -> FEATURES_OK -> DRIVER_OK
         /// https://docs.oasis-open.org/virtio/virtio/v1.3/csd01/virtio-v1.3-csd01.html#x1-1220001
@@ -239,6 +243,8 @@ impl VirtioPciCommonConfig {
                 self.driver_status, status
             );
         }
+        // Writing 0 is a reset request, whatever state the device was in.
+        status == INIT
     }
 
     fn read_common_config_word(
