@@ -358,6 +358,10 @@ impl AsyncFileEngine {
             Some(overlay) => overlay.runs(offset, u64::from(count)),
             None => vec![(offset, u64::from(count), false)],
         };
+        // An empty read has no run, so no operation to wait for.
+        if runs.is_empty() {
+            return Ok(FileEngineOk::Executed(RequestOk { req, count: 0 }));
+        }
         if let [(_, _, in_overlay)] = runs[..] {
             let fd = if in_overlay { OVERLAY_FD } else { BASE_FD };
             let wrapped_user_data = WrappedRequest::new_with_dirty_tracking(addr, req);
