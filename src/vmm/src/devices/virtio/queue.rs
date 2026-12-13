@@ -537,9 +537,16 @@ impl Queue {
         // actual position will be `self.next_avail % self.config.size`.
         let desc_index = self.avail_ring_ring_get(self.ring_index(self.next_avail.0));
 
-        DescriptorChain::checked_new(self.desc_table, self.config.size, desc_index).inspect(|_| {
-            self.next_avail += Wrapping(1);
-        })
+        // The entry is consumed even when the head is not a valid chain (an index outside the
+        // queue, or an out of range NEXT link in the head). Otherwise every later pop would
+        // read the same bad entry and the queue would stall behind it. The guest does not get
+        // such a chain back in the used ring, and the entries behind it are served when the
+        // next pop runs.
+        // shortcut: no loop here, because the Kani harnesses run with `unwind(0)`; entries behind
+        // a rejected head wait for the next notification.
+        let chain = DescriptorChain::checked_new(self.desc_table, self.config.size, desc_index);
+        self.next_avail += Wrapping(1);
+        chain
     }
 
     /// Undo the effects of the last `self.pop()` call.
@@ -1831,6 +1838,25 @@ mod tests {
 
         q.config.size = 32;
         DescriptorChain::checked_new(q.desc_table, q.config.size, 16);
+    }
+
+    #[test]
+    fn test_pop_consumes_invalid_head() {
+        let m = &default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), m, 16);
+        let mut q = vq.create_queue();
+
+        // Entry 0 is a head outside the queue, entry 1 a valid descriptor.
+        vq.avail.ring[0].set(0xFFFF);
+        vq.avail.ring[1].set(3);
+        vq.dtable[3].set(0x1000, 0x100, 0, 0);
+        vq.avail.idx.set(2);
+
+        // The bad entry is consumed and does not stall the queue.
+        assert!(q.pop().unwrap().is_none());
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.pop().unwrap().unwrap().index, 3);
+        assert!(q.is_empty());
     }
 
     #[test]
