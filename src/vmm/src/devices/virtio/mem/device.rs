@@ -501,7 +501,7 @@ impl VirtioMem {
                 Ok(Some(desc)) => desc,
                 Ok(None) => break,
                 Err(err) => {
-                    result = result.and(Err(err.into()));
+                    result = result.and_then(|()| Err(err.into()));
                     break;
                 }
             };

@@ -2144,7 +2144,7 @@ pub(crate) mod tests {
         use crate::devices::virtio::transport::mmio::MmioTransport;
         use crate::vstate::bus::BusDevice;
 
-        let mut balloon = Balloon::new(16, true, 0, true, false).unwrap();
+        let balloon = Balloon::new(16, true, 0, true, false).unwrap();
         let host_pages = balloon.num_pages();
         let mut before = [0u8; BALLOON_CONFIG_SPACE_SIZE];
         balloon.read_config(0, &mut before);

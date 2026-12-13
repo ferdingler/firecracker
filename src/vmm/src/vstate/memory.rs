@@ -1277,10 +1277,14 @@ impl GuestMemoryExtension for GuestMemoryMmap {
 
     /// Mark memory range as dirty
     fn mark_dirty(&self, addr: GuestAddress, len: usize) {
-        // ignore invalid ranges using .flatten()
-        for slice in self.get_slices(addr, len).flatten() {
-            slice.bitmap().mark_dirty(0, slice.len());
-        }
+        // Ignore invalid ranges. This only touches the dirty bitmap, never the memory, so it
+        // goes around the plugged check of `GuestRegionMmapExt::get_slice`.
+        let _ = self.try_for_each_region_in_range(addr, len, |region, start, chunk_len| {
+            if let Ok(slice) = region.inner.get_slice(start, chunk_len) {
+                slice.bitmap().mark_dirty(0, slice.len());
+            }
+            Ok(())
+        });
     }
 
     /// Dumps all contents of GuestMemoryMmap to a writer.
