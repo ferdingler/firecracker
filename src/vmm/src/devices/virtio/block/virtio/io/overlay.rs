@@ -17,6 +17,8 @@
 //! overlay is always whole. Linux guests write in 4 KiB blocks, so this is
 //! rare.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -44,13 +46,13 @@ pub struct Overlay {
     /// the write succeeds, so a failed write leaves them reading the
     /// backing file; a write that covers one in part does not copy it up
     /// over the bytes in flight.
-    pending: Vec<u64>,
+    pending: BTreeMap<u64, u32>,
     /// Byte ranges of successful writes into chunks that were still
     /// `pending` when the write ended, and so were not marked. A write that
     /// covers a pending chunk in part skips its copy-up (`prepare_write`),
     /// so when the last write holding the chunk ends, the rest of it is
     /// copied up from the backing file (`end_write`).
-    deferred: Vec<(u64, u64)>,
+    deferred: BTreeMap<u64, Vec<(u64, u64)>>,
 }
 
 /// An unnamed file in `dir`, or, where the filesystem has no `O_TMPFILE`, a
@@ -181,8 +183,8 @@ impl Overlay {
             size,
             dirty: vec![0; words],
             touched: Vec::new(),
-            pending: Vec::new(),
-            deferred: Vec::new(),
+            pending: BTreeMap::new(),
+            deferred: BTreeMap::new(),
         })
     }
 
@@ -323,10 +325,10 @@ impl Overlay {
         let (first, last) = (offset / CHUNK, (end - 1) / CHUNK);
         let head_partial = !offset.is_multiple_of(CHUNK);
         let tail_partial = end < ((last + 1) * CHUNK).min(self.size);
-        if head_partial && !self.is_dirty(first) && !self.pending.contains(&first) {
+        if head_partial && !self.is_dirty(first) && !self.pending.contains_key(&first) {
             self.copy_up(base, first)?;
         }
-        if tail_partial && !self.is_dirty(last) && !self.pending.contains(&last) {
+        if tail_partial && !self.is_dirty(last) && !self.pending.contains_key(&last) {
             self.copy_up(base, last)?;
         }
         Ok(())
@@ -341,7 +343,7 @@ impl Overlay {
         if len > 0 {
             for chunk in offset / CHUNK..=(offset + len - 1) / CHUNK {
                 if !self.is_dirty(chunk) {
-                    self.pending.push(chunk);
+                    *self.pending.entry(chunk).or_insert(0) += 1;
                     held.push(chunk);
                 }
             }
@@ -364,8 +366,12 @@ impl Overlay {
         ok: bool,
     ) -> io::Result<()> {
         for chunk in held {
-            if let Some(i) = self.pending.iter().position(|c| c == chunk) {
-                self.pending.swap_remove(i);
+            if let Entry::Occupied(mut held_by) = self.pending.entry(*chunk) {
+                if *held_by.get() > 1 {
+                    *held_by.get_mut() -= 1;
+                } else {
+                    held_by.remove();
+                }
             }
         }
         let end = offset + len;
@@ -376,25 +382,20 @@ impl Overlay {
             if ok {
                 let (s, e) = (offset.max(start), end.min(stop));
                 if s < e {
-                    self.deferred.push((s, e - s));
+                    self.deferred.entry(chunk).or_default().push((s, e - s));
                 }
             }
-            if self.pending.contains(&chunk) {
+            if self.pending.contains_key(&chunk) {
                 continue;
             }
             if self.is_dirty(chunk) {
-                self.deferred.retain(|&(s, _)| s < start || s >= stop);
+                self.deferred.remove(&chunk);
                 continue;
             }
             // The last holder: settle the chunk. The ranges stay in
             // `deferred` until the chunk is marked, so a failed copy leaves
             // them for the next settling to retry.
-            let mut ranges: Vec<(u64, u64)> = self
-                .deferred
-                .iter()
-                .copied()
-                .filter(|&(s, _)| s >= start && s < stop)
-                .collect();
+            let mut ranges = self.deferred.get(&chunk).cloned().unwrap_or_default();
             if ranges.is_empty() {
                 continue;
             }
@@ -416,7 +417,7 @@ impl Overlay {
             // the guest is not told this write succeeded.
             match copied {
                 Ok(()) => {
-                    self.deferred.retain(|&(s, _)| s < start || s >= stop);
+                    self.deferred.remove(&chunk);
                     self.mark(chunk);
                 }
                 Err(err) => result = result.and(Err(err)),
@@ -591,7 +592,8 @@ mod tests {
             !ov.is_dirty(1),
             "a chunk not whole in the overlay is not marked"
         );
-        assert_eq!(ov.deferred, vec![(CHUNK + 512, 512)]);
+        assert_eq!(ov.deferred.get(&1), Some(&vec![(CHUNK + 512, 512)]));
+        assert_eq!(ov.deferred.len(), 1);
 
         // The next write into the chunk settles it, B's bytes included.
         let held_c = ov.begin_write(CHUNK + 2048, 512);
@@ -634,6 +636,67 @@ mod tests {
     /// The directory test drives are made in.
     fn dir() -> std::path::PathBuf {
         std::env::temp_dir()
+    }
+
+    /// One async guest write over N chunks must settle in time linear in N.
+    /// Each N runs on its own thread with a deadline, so a quadratic
+    /// `end_write` fails in seconds instead of hanging the test.
+    #[test]
+    fn test_end_write_scales_linearly_with_held_chunks() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const DEADLINE: Duration = Duration::from_secs(5);
+        // Absolute bound for the largest N (65536 chunks = 256 MiB write):
+        // linear work is a few ms even unoptimised; 1 s leaves 100x margin.
+        const ABS_BOUND: Duration = Duration::from_secs(1);
+        let mut times: Vec<(u64, Duration)> = Vec::new();
+        for n in [4096u64, 16384, 65536] {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let tmp = vmm_sys_util::tempfile::TempFile::new().unwrap();
+                let base = tmp.as_file().try_clone().unwrap();
+                let len = n * CHUNK;
+                let mut ov = Overlay::create(&dir(), len).unwrap();
+                let held = ov.begin_write(0, len);
+                assert_eq!(held.len() as u64, n);
+                let start = Instant::now();
+                ov.end_write(&base, 0, len, &held, true).unwrap();
+                let took = start.elapsed();
+                assert_eq!(ov.dirty_chunks(), n);
+                let _ = tx.send(took);
+            });
+            match rx.recv_timeout(DEADLINE) {
+                Ok(took) => {
+                    eprintln!("end_write N={n}: {took:?}");
+                    times.push((n, took));
+                }
+                Err(_) => panic!(
+                    "end_write over N={n} held chunks not done in {DEADLINE:?}; \
+                     earlier timings: {times:?}"
+                ),
+            }
+        }
+        for w in times.windows(2) {
+            let (ratio_n, ratio_t) = (
+                w[1].0 / w[0].0,
+                w[1].1.as_secs_f64() / w[0].1.as_secs_f64().max(1e-6),
+            );
+            assert!(
+                ratio_t <= 2.0 * ratio_n as f64,
+                "{}x chunks cost {ratio_t:.1}x time ({:?} -> {:?}): not near-linear",
+                ratio_n,
+                w[0].1,
+                w[1].1
+            );
+        }
+        let last = times.last().unwrap();
+        assert!(
+            last.1 <= ABS_BOUND,
+            "N={} took {:?} > {ABS_BOUND:?}",
+            last.0,
+            last.1
+        );
     }
 
     /// The drive as the overlay presents it.
@@ -776,8 +839,8 @@ pub(crate) mod verification {
             // problem far too large. Nothing reads a word past the drive.
             dirty: vec![word],
             touched,
-            pending: Vec::new(),
-            deferred: Vec::new(),
+            pending: BTreeMap::new(),
+            deferred: BTreeMap::new(),
         }
     }
 
@@ -888,8 +951,8 @@ pub(crate) mod verification {
             dirty: vec![0; 3],
             // Room for every word, so marking never grows the vector.
             touched: Vec::with_capacity(8),
-            pending: Vec::new(),
-            deferred: Vec::new(),
+            pending: BTreeMap::new(),
+            deferred: BTreeMap::new(),
         };
         let offset: u64 = kani::any_where(|o| *o < size);
         let len: u64 = kani::any_where(|l| *l <= CHUNK + 1 && *l <= size - offset);
@@ -930,8 +993,8 @@ pub(crate) mod verification {
             size,
             dirty,
             touched,
-            pending: Vec::new(),
-            deferred: Vec::new(),
+            pending: BTreeMap::new(),
+            deferred: BTreeMap::new(),
         }
     }
 
