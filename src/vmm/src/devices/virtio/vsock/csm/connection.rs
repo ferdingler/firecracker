@@ -223,7 +223,12 @@ where
 
             // The maximum amount of data we can read in is limited by both the RX buffer size and
             // the peer available buffer space.
-            let max_len = std::cmp::min(pkt.buf_size(), self.peer_avail_credit());
+            // The read is also capped at `MAX_PKT_BUF_SIZE`, so the bytes consumed from the host
+            // stream can always be committed: `commit_hdr` rejects longer packets.
+            let max_len = std::cmp::min(
+                std::cmp::min(pkt.buf_size(), self.peer_avail_credit()),
+                super::super::defs::MAX_PKT_BUF_SIZE,
+            );
 
             // Read data from the stream straight to the RX buffer, for maximum throughput.
             match pkt.read_at_offset_from(mem, &mut self.stream, 0, max_len) {
@@ -372,8 +377,17 @@ where
             {
                 *recv_off = *recv_off || (pkt.hdr.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0);
                 *send_off = *send_off || (pkt.hdr.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0);
-                if *recv_off && *send_off && self.tx_buf.is_empty() {
-                    self.pending_rx.insert(PendingRx::Rst);
+                if *recv_off && *send_off {
+                    if self.tx_buf.is_empty() {
+                        self.pending_rx.insert(PendingRx::Rst);
+                    } else {
+                        // Same as the `Established` arm: bound the wait for the TX buffer to
+                        // drain. Keep an already armed timer so repeated SHUTDOWNs do not
+                        // extend it.
+                        self.expiry.get_or_insert_with(|| {
+                            Instant::now() + Duration::from_millis(defs::CONN_SHUTDOWN_TIMEOUT_MS)
+                        });
+                    }
                 }
             }
 
@@ -663,9 +677,11 @@ where
 
     /// Check if the credit information the peer has last received from us is outdated.
     fn peer_needs_credit_update(&self) -> bool {
-        let peer_seen_free_buf =
-            Wrapping(defs::CONN_TX_BUF_SIZE) - (self.fwd_cnt - self.last_fwd_cnt_to_peer);
-        peer_seen_free_buf < Wrapping(defs::CONN_CREDIT_UPDATE_THRESHOLD)
+        // The guest can send past its credit, so more than `CONN_TX_BUF_SIZE` bytes may have been
+        // forwarded since the last update: saturate instead of wrapping.
+        let unseen = (self.fwd_cnt - self.last_fwd_cnt_to_peer).0;
+        let peer_seen_free_buf = defs::CONN_TX_BUF_SIZE.saturating_sub(unseen);
+        peer_seen_free_buf < defs::CONN_CREDIT_UPDATE_THRESHOLD
     }
 
     /// Check if we need to ask the peer for a credit update before sending any more data its
@@ -677,7 +693,11 @@ where
     /// Get the maximum number of bytes that we can send to our peer, without overflowing its
     /// buffer.
     fn peer_avail_credit(&self) -> u32 {
-        (Wrapping(self.peer_buf_alloc) - (self.rx_cnt - self.peer_fwd_cnt)).0
+        // `peer_fwd_cnt` is guest-controlled and may run ahead of `rx_cnt` (or `peer_buf_alloc`
+        // may shrink): the in-flight count then exceeds `peer_buf_alloc`, so saturate to zero
+        // instead of wrapping to a credit above what the peer advertised.
+        self.peer_buf_alloc
+            .saturating_sub((self.rx_cnt - self.peer_fwd_cnt).0)
     }
 
     /// Prepare a packet header for transmission to our peer.
@@ -704,6 +724,8 @@ mod tests {
     use super::super::super::defs::uapi;
     use super::super::defs as csm_defs;
     use super::*;
+    use crate::devices::virtio::queue::VIRTQ_DESC_F_WRITE;
+    use crate::devices::virtio::vsock::defs as vsock_defs;
     use crate::devices::virtio::vsock::device::{RXQ_INDEX, TXQ_INDEX};
     use crate::devices::virtio::vsock::test_utils;
     use crate::devices::virtio::vsock::test_utils::TestContext;
@@ -872,11 +894,16 @@ mod tests {
         }
 
         fn new(conn_state: ConnState) -> Self {
+            Self::new_with_rx_len(conn_state, 4096)
+        }
+
+        fn new_with_rx_len(conn_state: ConnState, rx_len: u32) -> Self {
             let vsock_test_ctx = TestContext::new();
             // Extract the metrics instance from the test backend to supply to connection
             // builders
             let metrics = vsock_test_ctx.device.backend.metrics.clone();
             let mut handler_ctx = vsock_test_ctx.create_event_handler_context();
+            handler_ctx.guest_rxvq.dtable[1].set(0x0040_1000, rx_len, VIRTQ_DESC_F_WRITE, 0);
             let stream = TestStream::new();
             let mut rx_pkt = VsockPacketRx::new().unwrap();
             rx_pkt
@@ -1400,6 +1427,85 @@ mod tests {
     }
 
     #[test]
+    fn test_unveil_g7_peer_closed_shutdown_arms_kill_timer() {
+        // The guest sends data the host peer does not take (TX buf non-empty), then a SHUTDOWN
+        // with no flags, then SHUTDOWN recv|send. The Established arm arms the kill timer in
+        // this situation; the PeerClosed arm must too, or the connection never goes away while
+        // the host peer does not drain.
+        let mut ctx = CsmTestContext::new_established();
+        let mut stream = TestStream::new();
+        stream.write_state = StreamState::WouldBlock;
+        ctx.set_stream(stream);
+
+        ctx.init_data_tx_pkt(&[1, 2, 3, 4]);
+        ctx.send();
+        assert!(!ctx.conn.tx_buf.is_empty());
+
+        ctx.init_tx_pkt(uapi::VSOCK_OP_SHUTDOWN, 0);
+        ctx.send();
+        assert_eq!(ctx.conn.state, ConnState::PeerClosed(false, false));
+
+        ctx.tx_pkt
+            .hdr
+            .set_flags(uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND);
+        ctx.send();
+        assert_eq!(ctx.conn.state, ConnState::PeerClosed(true, true));
+        assert!(!ctx.conn.tx_buf.is_empty());
+        assert!(!ctx.conn.has_pending_rx());
+        assert!(
+            ctx.conn.will_expire(),
+            "PeerClosed(true,true) with undrained tx_buf has no kill timer (expiry={:?})",
+            ctx.conn.expiry()
+        );
+    }
+
+    // Unveil repro G6/cex6: `peer_needs_credit_update` computes
+    // `CONN_TX_BUF_SIZE - (fwd_cnt - last_fwd_cnt_to_peer)` with wrapping arithmetic. When a TX
+    // buffer flush moves `fwd_cnt` by more than `CONN_TX_BUF_SIZE` past the last value sent to
+    // the peer (guest sent more than the advertised credit), the subtraction wraps to a huge
+    // value and no CreditUpdate is queued, so the guest is never told how much was consumed.
+    #[test]
+    fn test_unveil_g6_credit_update_after_overrun_flush() {
+        let mut ctx = CsmTestContext::new_established();
+        let chunk = [0xa5u8; 4096];
+
+        // 4 KiB reaches the host stream directly; below the credit-update threshold.
+        ctx.init_data_tx_pkt(&chunk);
+        ctx.send();
+        assert_eq!(ctx.conn.fwd_cnt.0, 4096);
+        assert!(!ctx.conn.has_pending_rx());
+
+        // Host stream stalls; the guest keeps sending (beyond its credit) until TX buf is full.
+        let mut stream = TestStream::new();
+        stream.write_state = StreamState::WouldBlock;
+        ctx.set_stream(stream);
+        for _ in 0..(csm_defs::CONN_TX_BUF_SIZE as usize / chunk.len()) {
+            ctx.init_data_tx_pkt(&chunk);
+            ctx.send();
+        }
+        assert_eq!(ctx.conn.tx_buf.len(), csm_defs::CONN_TX_BUF_SIZE as usize);
+        assert_eq!(ctx.conn.state, ConnState::Established);
+
+        // The host drains the whole buffer in one flush.
+        ctx.set_stream(TestStream::new());
+        ctx.notify_epollout();
+        assert!(ctx.conn.tx_buf.is_empty());
+        assert_eq!(
+            ctx.conn.fwd_cnt.0,
+            4096 + csm_defs::CONN_TX_BUF_SIZE,
+            "all bytes were forwarded to the host"
+        );
+
+        // Intended: the guest has seen no fwd_cnt update for > CONN_TX_BUF_SIZE bytes, so a
+        // credit update must be pending.
+        assert!(
+            ctx.conn.has_pending_rx(),
+            "no CreditUpdate queued after fwd_cnt advanced {} bytes past last_fwd_cnt_to_peer",
+            (ctx.conn.fwd_cnt - ctx.conn.last_fwd_cnt_to_peer).0
+        );
+    }
+
+    #[test]
     fn test_stream_write_error() {
         // Test case: sending a data packet to a broken / closed backing stream should kill it.
         {
@@ -1467,5 +1573,48 @@ mod tests {
         assert!(ctx.conn.has_pending_rx());
         ctx.recv();
         assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+    }
+
+    // A guest RX buffer larger than `MAX_PKT_BUF_SIZE` must not make the read consume more
+    // bytes than `commit_hdr` accepts.
+    #[test]
+    fn test_rx_read_capped_at_max_pkt_buf_size() {
+        let mut ctx = CsmTestContext::new_with_rx_len(
+            ConnState::Established,
+            2 * vsock_defs::MAX_PKT_BUF_SIZE,
+        );
+        ctx.conn.peer_buf_alloc = u32::MAX;
+        let data = vec![0x5a; 2 * vsock_defs::MAX_PKT_BUF_SIZE as usize];
+        ctx.set_stream(TestStream::new_with_read_buf(&data));
+        ctx.notify_epollin();
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RW);
+        assert_eq!(ctx.rx_pkt.hdr.len(), vsock_defs::MAX_PKT_BUF_SIZE);
+        ctx.rx_pkt.commit_hdr(&ctx._vsock_test_ctx.mem).unwrap();
+        assert_eq!(
+            ctx.conn.stream.read_buf.len(),
+            data.len() - vsock_defs::MAX_PKT_BUF_SIZE as usize
+        );
+    }
+
+    // Unveil repro vsock-dumbo-parsers/G3: a guest TX header whose fwd_cnt exceeds the number of
+    // bytes the host has sent must not make the host believe the guest has more receive space
+    // than the buf_alloc it advertised (vsock spec: free = buf_alloc - (sent - fwd_cnt)).
+    #[test]
+    fn test_guest_fwd_cnt_ahead_of_sent_bytes_does_not_inflate_credit() {
+        let mut ctx = CsmTestContext::new_established();
+        // The host has sent nothing yet (rx_cnt == 0); the guest claims it forwarded 1000 bytes.
+        ctx.init_tx_pkt(uapi::VSOCK_OP_CREDIT_UPDATE, 0)
+            .hdr
+            .set_fwd_cnt(1000);
+        ctx.send();
+        assert_eq!(ctx.conn.peer_fwd_cnt, Wrapping(1000));
+        assert_eq!(ctx.conn.rx_cnt, Wrapping(0));
+        assert!(
+            ctx.conn.peer_avail_credit() <= ctx.conn.peer_buf_alloc,
+            "credit {} exceeds advertised buf_alloc {}",
+            ctx.conn.peer_avail_credit(),
+            ctx.conn.peer_buf_alloc
+        );
     }
 }
