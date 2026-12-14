@@ -679,6 +679,9 @@ pub(crate) mod verification {
 
     /// A run lies within the region and `max`, its bytes come from memory
     /// the record owns, and it reads what its pages read one at a time.
+    /// That is all `run_model` (a run of one page) leaves out, so a caller
+    /// proved against it holds for longer runs; the model is also checked
+    /// here to be `run(p, 1)`.
     #[kani::proof]
     #[kani::unwind(5)]
     #[kani::stub(sys::munmap, sys::stubs::munmap)]
@@ -688,6 +691,14 @@ pub(crate) mod verification {
         let p: usize = kani::any_where(|p| *p < N);
         let max: usize = kani::any_where(|m| (1..=N).contains(m));
         let (source, k) = pristine.run(p, max);
+        // `run_model` is the first page of the run, alone: the same source
+        // and bytes as `run(p, 1)`, and so as page 0 of this run.
+        match (run_model(&pristine, p, max), pristine.run(p, 1)) {
+            ((Source::Bytes(m), 1), (Source::Bytes(r), 1)) => assert_eq!(word(m), word(r)),
+            ((Source::Zero, 1), (Source::Zero, 1))
+            | ((Source::Refetch, 1), (Source::Refetch, 1)) => {}
+            _ => panic!("run_model differs from run(p, 1)"),
+        }
         assert!(k >= 1 && k <= max && p + k <= N);
         for j in 0..k {
             match (&source, pristine.run(p + j, 1).0) {
@@ -775,23 +786,35 @@ pub(crate) mod verification {
             zero: vec![0; PAGE],
         };
         let mut mem = any_memory(N);
+        let mem_before = mem.clone();
+        let index_before = pristine.index.clone();
         // SAFETY: pages `p..p + k` of `mem`, which nothing else uses.
         let res = unsafe { pristine.refetch(p, k, mem.as_mut_ptr().add(p).cast()) };
+        // This is the postcondition `refetch_model` has, and nothing more:
+        // a failure changes nothing, and a success changes only pages
+        // `p..p + k`, of the record and of memory.
+        for q in 0..N {
+            if res.is_err() || !(p..p + k).contains(&q) {
+                assert_eq!(mem[q], mem_before[q]);
+                assert_eq!(pristine.index[q], index_before[q]);
+            }
+        }
         if res.is_ok() {
-            // Each refetched page is a zero page and read back as zero, or
-            // kept as it was read back. Checked against what `keep_copy`
+            // Each refetched page is a zero page exactly when it read back
+            // as zero, else kept as it was read back, numbered in order
+            // after the existing copies. Checked against what `keep_copy`
             // was given: reading `copies` back makes CBMC's problem too
             // large; `verify_keep_copy` covers the append.
+            let mut kept = 0;
             for q in p..p + k {
-                match pristine.index[q] {
-                    ZERO_PAGE => assert_eq!(mem[q], 0),
-                    c => {
-                        let c = c as usize - ncopies;
-                        assert!(c < KEPT_COUNT.load(Ordering::Relaxed));
-                        assert_eq!(KEPT[c].load(Ordering::Relaxed), mem[q]);
-                    }
+                assert_eq!(pristine.index[q] == ZERO_PAGE, mem[q] == 0);
+                if mem[q] != 0 {
+                    assert_eq!(pristine.index[q] as usize, ncopies + kept);
+                    assert_eq!(KEPT[kept].load(Ordering::Relaxed), mem[q]);
+                    kept += 1;
                 }
             }
+            assert_eq!(KEPT_COUNT.load(Ordering::Relaxed), kept);
         }
         kani::cover!(res.is_ok() && k > 1, "refetches a run");
         kani::cover!(
@@ -813,7 +836,8 @@ pub(crate) mod verification {
         u32::try_from(pristine.copies.len() / pristine.page + n).unwrap()
     }
 
-    /// `keep_copy` appends the page and returns its number.
+    /// `keep_copy` appends the page and returns its number, as
+    /// `keep_copy_model` does.
     #[kani::proof]
     #[kani::unwind(3)]
     fn verify_keep_copy() {
@@ -825,7 +849,13 @@ pub(crate) mod verification {
             base: Base::Zero,
             zero: vec![0; PAGE],
         };
+        // The model, on the same record, which is what `verify_refetch`
+        // rests on: it numbers the page after the existing copies and
+        // records its bytes, as `keep_copy` does.
+        let modelled = keep_copy_model(&mut pristine, &page);
         let n = pristine.keep_copy(&page);
+        assert_eq!(n, modelled);
+        assert_eq!(word(&page), KEPT[0].load(Ordering::Relaxed));
         assert_eq!(n, 2);
         assert_eq!(pristine.copies.len(), 3 * PAGE);
         assert_eq!(word(&pristine.copies[2 * PAGE..]), word(&page));
@@ -855,24 +885,48 @@ pub(crate) mod verification {
         (source, 1)
     }
 
-    /// Model of `Pristine::refetch` for harnesses of its callers: it writes
-    /// only pages `p..p + k` at `dst`, which must all go back to the
-    /// handler, and reads them back as zero pages. It never fails: the
-    /// callers only pass a failure up with `?`, and building that error
-    /// makes CBMC's problem too large. `verify_refetch` covers the real
-    /// one, failures included.
+    /// Model of `Pristine::refetch` for harnesses of its callers, as
+    /// general as the real function on success. It never fails: a failure
+    /// changes nothing (`madvise_dontneed` fails before it drops a page,
+    /// which `verify_refetch` checks) and the callers only pass it up
+    /// with `?`, and building the error makes CBMC run out of memory. It
+    /// writes any bytes to pages `p..p + k` at `dst`, which must all go
+    /// back to the handler, and nothing else: a page of zeros becomes a
+    /// zero page and any other is kept, numbered after the existing
+    /// copies. That is
+    /// the postcondition `verify_refetch` proves of the real one, so a
+    /// caller proved against this holds for `Pristine::refetch`.
     pub(crate) unsafe fn refetch_model(
         pristine: &mut Pristine,
         p: usize,
         k: usize,
         dst: *mut u8,
     ) -> std::io::Result<()> {
+        assert_eq!(pristine.page, PAGE);
         for j in 0..k {
             assert_eq!(pristine.index[p + j], FROM_BASE);
-            pristine.index[p + j] = ZERO_PAGE;
+            let bytes: [u8; PAGE] = kani::any();
+            // SAFETY: the caller's contract, which this checks.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(j * PAGE), PAGE) };
+            pristine.index[p + j] = if word(&bytes) == 0 {
+                ZERO_PAGE
+            } else {
+                // `extend_from_slice` is too large for CBMC; the capacity
+                // `any_bytes` reserved always has room.
+                let len = pristine.copies.len();
+                assert!(len + PAGE <= pristine.copies.capacity());
+                // SAFETY: within the capacity, which the write initialises.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        pristine.copies.as_mut_ptr().add(len),
+                        PAGE,
+                    );
+                    pristine.copies.set_len(len + PAGE);
+                }
+                u32::try_from(pristine.copies.len() / PAGE - 1).unwrap()
+            };
         }
-        // SAFETY: the caller's contract, which this checks.
-        unsafe { std::ptr::write_bytes(dst, 0, k * pristine.page) };
         Ok(())
     }
 

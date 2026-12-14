@@ -361,6 +361,9 @@ pub(crate) mod stubs {
         Ok(n)
     }
 
+    /// Assumption about the kernel: it fails with any errno, or writes
+    /// some bytes (here, one) within the first `n <= buf.len()` and
+    /// returns `n`. Not proved: it wraps `pread(2)`.
     pub(crate) fn pread(_fd: RawFd, buf: &mut [u8], _offset: u64) -> SysResult<usize> {
         if kani::any() {
             return Err(any_errno());
@@ -371,6 +374,9 @@ pub(crate) mod stubs {
         Ok(n)
     }
 
+    /// Assumption about the kernel: it fails with any errno, or reads the
+    /// first `n <= buf.len()` bytes and returns `n`. Not proved: it wraps
+    /// `pwrite(2)`.
     pub(crate) fn pwrite(_fd: RawFd, buf: &[u8], _offset: u64) -> SysResult<usize> {
         if kani::any() {
             return Err(any_errno());
@@ -432,6 +438,10 @@ pub(crate) mod stubs {
 
     /// A mapping is a fresh allocation of `len` bytes, leaked: `munmap`
     /// does not free it, so a use after unmapping is not caught here.
+    ///
+    /// Assumption about the kernel: a successful `mmap` returns `len`
+    /// readable bytes with any contents, and does not touch other memory.
+    /// Not proved: it wraps `mmap(2)`.
     pub(crate) fn mmap_read_shared(_fd: RawFd, _offset: u64, len: usize) -> SysResult<*const u8> {
         if kani::any() {
             let mem: Vec<u8> = vec![kani::any(); len];
@@ -441,10 +451,15 @@ pub(crate) mod stubs {
         }
     }
 
+    /// Assumption about the kernel: unmapping a range that was mapped
+    /// with this length succeeds and affects nothing else. Not proved: it
+    /// wraps `munmap(2)`.
     pub(crate) unsafe fn munmap(ptr: *const u8, len: usize) {
         unsafe { touch_read(ptr, len) };
     }
 
+    /// Assumption about the kernel: `fstat` returns any device and inode,
+    /// or any errno. Not proved: it wraps `fstat(2)`.
     pub(crate) fn file_id(_fd: RawFd) -> SysResult<(u64, u64)> {
         if kani::any() {
             Ok((kani::any(), kani::any()))
@@ -455,6 +470,10 @@ pub(crate) mod stubs {
 
     /// The pages are dropped and fault in again with any contents (a
     /// userfaultfd handler serves them).
+    ///
+    /// Assumption about the kernel: on failure no page changes; on
+    /// success only the `len` bytes at `ptr` change. Not proved: it wraps
+    /// `madvise(2)`.
     pub(crate) unsafe fn madvise_dontneed(ptr: *mut u8, len: usize) -> SysResult<()> {
         if kani::any() {
             unsafe { touch_write(ptr, len) };
@@ -465,6 +484,9 @@ pub(crate) mod stubs {
     }
 
     /// The kernel reads the `num_pages` bits of the bitmap, in `u64`s.
+    ///
+    /// Assumption about the kernel: it only reads the bitmap, and fails
+    /// with any errno or succeeds. Not proved: it wraps an ioctl.
     pub(crate) unsafe fn clear_dirty_log_ioctl(
         _vm_fd: RawFd,
         arg: &kvm_bindings::kvm_clear_dirty_log,
