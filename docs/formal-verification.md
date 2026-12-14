@@ -60,6 +60,18 @@ Individual harnesses can then be executed using `cargo kani` similarly to how
 harness needs to be specified via `--harness`. Note, however, that many
 harnesses require significant memory, and might result in OOM conditions.
 
+Use the flags CI uses (see `tests/integration_tests/test_kani.py`), for example:
+
+```sh
+cargo kani -p vmm -Z unstable-options -Z stubbing -Z function-contracts \
+    -Z restrict-vtable -Z loop-contracts --exact \
+    --harness devices::virtio::queue::verification::verify_is_empty
+```
+
+Do not add `--verbose`: with Kani 0.68.0 it makes the compiler panic in
+`kani_middle/analysis.rs` (an `unwrap()` on `None`) for harnesses such as the
+virtio queue and token bucket proofs, which then never run.
+
 ## An example harness
 
 The following is adapted from our Rate Limiter harness suite. It aims to verify
