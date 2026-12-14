@@ -53,7 +53,7 @@ use crate::{DirtyBitmap, VmState, Vmm, VmmError};
 mod pristine;
 #[cfg(test)]
 mod tests;
-use pristine::{Pristine, Source, UffdMode};
+use pristine::{Pristine, Source, UffdMode, slot_pages};
 
 /// What `mark` recorded.
 #[derive(Debug)]
@@ -227,19 +227,12 @@ fn reset_memory_from(
             crate::utils::failpoint::failpoint!("reset:slot", err("injected failure"));
             let words = &bits[region.slot_words(i)];
             let dst = slot.slice.ptr_guard_mut().as_ptr();
-            // SAFETY: `dst` is the slot's memory, `slot.slice.len()` bytes,
-            // page `i * slot_size / page` of the region; the guest is paused
-            // and device emulation is stopped.
-            unsafe {
-                reset_slot(
-                    dst,
-                    slot.slice.len() / page,
-                    i * region.slot_size / page,
-                    words,
-                    src,
-                    stats,
-                )
-            }?;
+            let first = i * region.slot_size / page;
+            let npages = slot_pages(dst, slot.slice.len(), page, first, src.pages());
+            // SAFETY: `dst` is the slot's memory, `npages` pages from page
+            // `first` of the region, page aligned and within it (checked
+            // above); the guest is paused and device emulation is stopped.
+            unsafe { reset_slot(dst, npages, first, words, src, stats) }?;
         }
     }
     Ok(())
@@ -459,16 +452,17 @@ fn reset_memory_hot_from(
             let slot = region.mem_slot(slot_nr);
             let base = i * region.slot_size;
             let first_page = base / page;
-            let npages = slot.slice.len() / page;
             let bits = &cand[r][region.slot_words(i)];
             let dst = slot.slice.ptr_guard_mut().as_ptr();
+            let npages = slot_pages(dst, slot.slice.len(), page, first_page, src.pages());
             if any_logged.is_none()
                 && let Some(w) = log.iter().position(|w| *w != 0)
             {
                 any_logged = Some((clears.len(), w * 64 + log[w].trailing_zeros() as usize));
             }
-            // SAFETY: `dst` is the slot's memory, `npages` pages; the guest
-            // is paused and device emulation is stopped.
+            // SAFETY: `dst` is the slot's memory, `npages` pages from page
+            // `first_page` of the region, page aligned and within it (checked
+            // above); the guest is paused and device emulation is stopped.
             unsafe {
                 reset_slot_hot(
                     dst,

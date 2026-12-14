@@ -245,18 +245,12 @@ impl Pristine {
         let mut next = 0usize;
         for (i, (slot, plugged)) in region.slots().enumerate() {
             let src = slot.slice.ptr_guard().as_ptr();
-            // SAFETY: `src` is the slot's memory, `slot.slice.len()` bytes,
-            // page aligned; the guest is paused.
-            unsafe {
-                out.capture_slot(
-                    src,
-                    slot.slice.len() / page,
-                    i * region.slot_size / page,
-                    plugged,
-                    &wanted,
-                    &mut next,
-                )
-            };
+            let first = i * region.slot_size / page;
+            let npages = slot_pages(src, slot.slice.len(), page, first, out.pages());
+            // SAFETY: `src` is the slot's memory, `npages` pages, page
+            // aligned and within the region (checked above); the guest is
+            // paused.
+            unsafe { out.capture_slot(src, npages, first, plugged, &wanted, &mut next) };
         }
         out.copies.truncate(next * page);
         out.copies.shrink_to_fit();
@@ -420,6 +414,36 @@ impl Pristine {
     }
 }
 
+/// Check, in every build, what the unsafe slot functions (`capture_slot`,
+/// `reset_slot`, `reset_slot_hot`) require of a slot and what their Kani
+/// harnesses take as given: its memory at `ptr` is page aligned, `len` is a
+/// whole number of pages, and the slot lies within the region's `pages`
+/// pages from page `first`. Returns the slot's pages. That the memory is not
+/// otherwise in use (the guest paused, device emulation stopped) cannot be
+/// checked here and stays the caller's to ensure.
+pub(crate) fn slot_pages(
+    ptr: *const u8,
+    len: usize,
+    page: usize,
+    first: usize,
+    pages: usize,
+) -> usize {
+    assert!(
+        page.is_power_of_two() && ptr.addr().is_multiple_of(page),
+        "slot memory {ptr:p} is not aligned to the {page} byte page"
+    );
+    assert!(
+        len.is_multiple_of(page),
+        "slot length {len} is not a whole number of {page} byte pages"
+    );
+    let npages = len / page;
+    assert!(
+        first.checked_add(npages).is_some_and(|end| end <= pages),
+        "slot pages {first}..{first}+{npages} lie beyond the region's {pages} pages"
+    );
+    npages
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -455,6 +479,48 @@ mod tests {
         let page = host_page_size();
         // SAFETY: as above.
         unsafe { std::slice::from_raw_parts(region.inner.as_ptr().add(p * page), page) }.to_vec()
+    }
+
+    #[test]
+    fn test_slot_pages_accepts_a_slot_within_the_region() {
+        let page = 4096;
+        let ptr = std::ptr::without_provenance::<u8>(16 * page);
+        assert_eq!(slot_pages(ptr, 4 * page, page, 2, 6), 4);
+        assert_eq!(slot_pages(ptr, 0, page, 6, 6), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not aligned")]
+    fn test_slot_pages_refuses_unaligned_memory() {
+        let page = 4096;
+        slot_pages(std::ptr::without_provenance(page + 8), page, page, 0, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a whole number")]
+    fn test_slot_pages_refuses_a_partial_page() {
+        let page = 4096;
+        slot_pages(std::ptr::without_provenance(page), page + 1, page, 0, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "beyond the region")]
+    fn test_slot_pages_refuses_a_slot_past_the_region() {
+        let page = 4096;
+        slot_pages(std::ptr::without_provenance(page), 3 * page, page, 2, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "beyond the region")]
+    fn test_slot_pages_refuses_an_overflowing_first_page() {
+        let page = 4096;
+        slot_pages(
+            std::ptr::without_provenance(page),
+            page,
+            page,
+            usize::MAX,
+            4,
+        );
     }
 
     #[test]
